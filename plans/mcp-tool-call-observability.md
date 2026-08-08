@@ -92,8 +92,7 @@ The middleware should:
 5. On success, log `ToolResult.structured_content` as the complete semantic result, unwrapping
    FastMCP's standard `{ "result": ... }` envelope and without also logging its duplicate text
    representation. Fall back to `ToolResult.content` when no structured result exists. Emit one
-   JSON info log. For
-   `onenote_get_page`, omit the result and emit `"result_omitted": true` instead.
+   JSON info log.
 6. On failure, emit one JSON error log containing the exception type and message, then re-raise the
    original exception so MCP behavior is unchanged.
 
@@ -273,7 +272,6 @@ After deployment:
    and result count, with the result present only once.
 4. Trigger one known tool error and confirm it is logged while the MCP client still receives the
    expected error.
-5. Confirm `onenote_get_page` records `result_omitted: true` and does not include page content.
 
 ## Acceptance criteria
 
@@ -282,8 +280,7 @@ After deployment:
 - Logs contain the user ID, timestamp, tool, complete parameters, status, and duration.
 - Railway parses `event`, `tool`, `status`, `duration_ms`, `response_chars`, `response_bytes`, and
   `result_count` as queryable top-level attributes.
-- Results are logged in full for every tool except `onenote_get_page`, which records
-  `result_omitted: true`.
+- Results are logged in full for every tool.
 - Tool errors and unexpected exceptions are logged and retain their existing client behavior.
 - Logging failures never fail a tool call.
 - Manual verification confirms the existing MCP tools continue to work.

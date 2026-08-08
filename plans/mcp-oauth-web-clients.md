@@ -11,9 +11,13 @@ and **without disturbing the existing `onmcp_` bearer path** used by CLI clients
   MCP-facing OAuth (DCR, CIMD, PKCE, token issuance, refresh) and **redirects users back to
   our app to authenticate via our existing Microsoft login + existing
   `MICROSOFT_REDIRECT_URI`**.
-- **Identity:** we pass our internal `users.id` to WorkOS's completion API; it becomes the
-  access-token `sub`. Request-time correlation is a primary-key lookup. Dedup stays keyed on
-  `microsoft_oid` via the existing upsert.
+- **Identity:** we pass our internal `users.id` to WorkOS's completion API; it is stored as the
+  AuthKit user's **`external_id`** and surfaced in the access token as an **`external_id` claim
+  via a JWT Template** (see "WorkOS configuration" §4). Request-time correlation is a
+  primary-key lookup on that claim. Dedup stays keyed on `microsoft_oid` via the existing upsert.
+  - **As-built correction:** an earlier draft assumed `users.id` would arrive as the token
+    `sub`. It does **not** — `sub` is WorkOS's own opaque `user_…` id. Correlation is via the
+    `external_id` claim, which requires the JWT Template; without it every web request 401s.
 - **Resource server:** FastMCP validates the WorkOS-issued JWT via JWKS. A **composite
   verifier** keeps the existing `onmcp_` token path for CLI clients.
 - **Web connection scope:** all sync-enabled notebooks (no per-notebook picker for web).
@@ -138,9 +142,9 @@ sequenceDiagram
     BR->>WO: completion API { external_auth_id, id: users.id, email, first/last name }
     WO-->>BR: { redirect_uri }
     BR-->>Cl: redirect → WO shows consent → code → client
-    Cl->>WO: POST /token (code + PKCE verifier) → JWT(sub=users.id) + refresh
+    Cl->>WO: POST /token (code + PKCE verifier) → JWT(external_id=users.id claim) + refresh
     Cl->>RS: Authorization: Bearer <WorkOS JWT>
-    RS->>RS: AuthKitProvider validates JWT (JWKS, iss, aud) → sub → get_by_id → scope
+    RS->>RS: AuthKitProvider validates JWT (JWKS, iss, aud) → external_id → get_by_id → scope
     RS-->>Cl: tool result
 ```
 
@@ -162,9 +166,10 @@ Leave `MICROSOFT_*` untouched. Add the new keys to `.env` / deployment secrets.
 - Build the AuthKit provider for JWT validation, and compose it with the existing
   `MCPConnectionTokenVerifier` so both token types work:
   1. **Looks like a JWT** (3 dot-separated segments) → validate via AuthKit/JWKS (`iss` =
-     `WORKOS_AUTHKIT_DOMAIN`, `aud` = `MCP_SERVER_URL`, `exp`). On success read `sub`
-     (= our `users.id`), resolve scope (Step 3), return `AccessToken` with the **same claims
-     shape used today** (`_CLAIM_CONNECTION_ID`, `_CLAIM_ALLOWED_NOTEBOOK_IDS`).
+     `WORKOS_AUTHKIT_DOMAIN`, `aud` = `MCP_SERVER_URL`, `exp`). On success read the
+     **`external_id` claim** (= our `users.id`; requires the JWT Template, see WorkOS config §4
+     — **not** `sub`, which is WorkOS's opaque id), resolve scope (Step 3), return `AccessToken`
+     with the **same claims shape used today** (`_CLAIM_CONNECTION_ID`, `_CLAIM_ALLOWED_NOTEBOOK_IDS`).
   2. **Else** (`onmcp_…`) → existing `MCPConnectionTokenVerifier.verify_token` path,
      **unchanged**.
 - Both converge on `(user_id, allowed_notebook_ids)`, so `app/mcp/tools.py` and
@@ -240,8 +245,8 @@ is also `UNIQUE` but is a backstop, not the matching key.
 - **A web user who already signed in on the web, then connects a client:** the bridge reuses
   `auth_service.complete_login` → oid-keyed upsert → **existing row returned, no duplicate**.
 - **Correlation is per-token, not per-request:** Microsoft login + dedup happen **once** at
-  authorize time; the JWT then carries `sub = users.id`; every MCP request is
-  `get_by_id(sub)`. No email matching, no Graph, no MSAL on the hot path.
+  authorize time; the JWT then carries our `users.id` in the **`external_id` claim**; every MCP
+  request is `get_by_id(external_id)`. No email matching, no Graph, no MSAL on the hot path.
 - **Un-onboarded user** (authenticates but has no `users` row / no synced notebooks): Step 3
   returns `None`/empty — **never auto-create**. Tools return empty with an implicit "connect
   and sync in the app first."
@@ -258,13 +263,82 @@ is also `UNIQUE` but is a backstop, not the matching key.
 | `MCP_SERVER_URL` | existing | reused as token audience/resource |
 | `MICROSOFT_*` | existing | unchanged |
 
-## WorkOS dashboard checklist (human, one-time)
-- [ ] Environment created; API key + client id + AuthKit domain captured.
+## WorkOS configuration — complete reference (as built)
+
+This is the full, explicit list of everything that must be configured in the WorkOS
+dashboard for a web MCP client (ChatGPT/claude.ai) to connect. Every item here was
+required in practice; the flow fails without it. **README-ready.**
+
+> Do all of this **per WorkOS environment**. Tokens are issued by, and validated against,
+> one specific environment (issuer = its AuthKit domain). We tested against **Staging**
+> (`successful-siren-11-staging.authkit.app`); the identical setup must be repeated in
+> **Production** before going live, and the app's `WORKOS_*` env vars must point at the
+> same environment whose dashboard you configured.
+
+### 1. Credentials (Dashboard → API Keys / environment)
+Capture and put into the app's environment (`backend/.env` locally, deployment secrets in prod):
+- **API key** (`sk_...`) → `WORKOS_API_KEY` (secret).
+- **Client ID** (`client_...`) → `WORKOS_CLIENT_ID`.
+- **AuthKit domain** (e.g. `https://<env>.authkit.app`) → `WORKOS_AUTHKIT_DOMAIN`. This is the
+  token **issuer**; JWKS + AS metadata are discovered from it. Our code prepends `https://` if
+  the value is bare, but prefer storing the full URL.
+
+### 2. Enable MCP / OAuth-server + dynamic onboarding
+- Enable the **MCP / OAuth-server** capability for the environment.
+- Enable **both Dynamic Client Registration (DCR) and Client ID Metadata Document (CIMD)** —
+  ChatGPT prefers CIMD, claude.ai supports both. Without these the client can't register.
+
+### 3. Standalone Connect — the login bridge (Dashboard → Connect → Configuration)
+- Create the **Standalone Connect OAuth application**.
+- Set the **Login URI** to our deployed bridge route, **exactly**:
+  `https://<our-host>/oauth/bridge/login`
+  (prod: `https://one-note-mcp-production.up.railway.app/oauth/bridge/login`).
+  - **This is where WorkOS redirects the user to authenticate**, appending `?external_auth_id=…`.
+  - ⚠️ **It must be the bridge login route, _not_ the Microsoft callback** (`/auth/microsoft/callback`).
+    Pointing it at the callback makes WorkOS land the user on the callback with no OAuth
+    `state`, producing `{"detail":"Missing OAuth state"}`. (This was a real failure we hit.)
+  - HTTPS required for a Production/Staging environment; `localhost` only works in a Sandbox env.
+
+### 4. JWT Template — emit `external_id` into the access token  ← **critical, easily missed**
+Dashboard → **Authentication → Features → JWT Template** (direct:
+`https://dashboard.workos.com/environment/authentication/features`).
+
+Add a claim so the access token carries our internal user id:
+```json
+{
+  "external_id": {{ user.external_id }}
+}
+```
+- The claim key **must** be `external_id` (the resource server reads `claims["external_id"]`).
+- **Why:** we hand WorkOS our `users.id` as the AuthKit user's `external_id` at completion
+  time, but AuthKit does **not** include `external_id` in the JWT by default — the token's
+  `sub` is WorkOS's own opaque `user_…` id, which is useless to us. Without this template the
+  server validates the signature, finds no `external_id`, cannot map the token to a `users`
+  row, and returns **401** (`WorkOS JWT carries no integer external_id claim (got None)`),
+  which surfaces in ChatGPT as *"There was a problem connecting."*
+- **Null handling:** if a user's `external_id` is null, WorkOS drops the key entirely — so this
+  only works if the user actually has an External ID set (see item 5).
+
+### 5. Confirm the user's External ID is populated
+Dashboard → **Users** → open the just-signed-in user → **External ID** field must show our
+integer `users.id` (e.g. `42`), not empty and not the WorkOS `user_…` id. This is set
+automatically by our completion call (`connect.complete_oauth2(user=UserObject(id=str(user.id)…))`).
+If it's empty, the JWT Template above renders nothing and auth 401s — investigate the
+completion call rather than the template.
+
+### 6. Microsoft Entra — no WorkOS-side change
+Standalone Connect delegates to *our* Microsoft login, so WorkOS never talks to Microsoft and
+needs no Entra redirect URI. Existing `MICROSOFT_*` config is unchanged.
+
+### One-time checklist
+- [ ] API key + Client ID + AuthKit domain captured → app env vars (matching this environment).
 - [ ] MCP/OAuth-server capability enabled.
 - [ ] **DCR and CIMD both enabled.**
 - [ ] Standalone Connect OAuth application created.
-- [ ] Single Login URI set to the deployed `https://<host>/oauth/bridge/login` (one
-      environment shared by local dev and prod).
+- [ ] Login URI = deployed `https://<host>/oauth/bridge/login` (**not** the Microsoft callback).
+- [ ] **JWT Template emits `external_id` = `{{ user.external_id }}`.**
+- [ ] Verified a real user's **External ID** shows the integer `users.id`.
+- [ ] Repeated for the **Production** environment before launch.
 
 ---
 
@@ -300,7 +374,9 @@ is also `UNIQUE` but is a backstop, not the matching key.
 ## Risks & open items
 - **claude.ai web may fail even when compliant** (client-side). Mitigation: strict compliance
   via WorkOS; commit only to ChatGPT.
-- **[VERIFY] token `sub` mapping** — fallback is a `workos_user_id` column (decided in spike).
+- ~~**[VERIFY] token `sub` mapping**~~ **RESOLVED:** `sub` is WorkOS's opaque id; our `users.id`
+  is carried in an **`external_id` claim** that must be emitted by a **JWT Template** (WorkOS
+  config §4). The `workos_user_id`-column fallback was not needed.
 - **[VERIFY] FastMCP `AuthKitProvider` import path / kwargs** — pin FastMCP; do not use the
   OAuth-Proxy `WorkOSProvider`.
 - **[VERIFY] WorkOS SDK completion method name** for Standalone Connect.

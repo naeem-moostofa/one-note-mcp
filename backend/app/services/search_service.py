@@ -357,6 +357,10 @@ class SearchService:
 # so the substring + trigram passes don't carry tsquery syntax with them.
 _TERM_RE = re.compile(r"\w+", re.UNICODE)
 
+# One run of letters or one run of digits. Splitting on the boundary between
+# them is what lets a query and a breadcrumb disagree about spacing.
+_ATOM_RE = re.compile(r"[^\W\d_]+|\d+", re.UNICODE)
+
 
 def _tokenize_terms(query: str) -> list[str]:
     """Split a query into bare terms of two characters or more."""
@@ -382,14 +386,22 @@ def _breadcrumb_terms(query: str) -> list[str]:
     return list(dict.fromkeys(term for term in terms if term not in STOPWORDS))
 
 
+def _atoms(token: str) -> tuple[str, ...]:
+    """A token split where letters meet digits, so "CS241" and "CS 241" agree.
+
+    Course codes get spaced one way in the query and the other way in the
+    notebook name, and word-to-word matching reads those as unrelated.
+    """
+    return tuple(match.group(0) for match in _ATOM_RE.finditer(token.lower()))
+
+
 def _breadcrumb_word_matches(term: str, word: str) -> bool:
     """Whether a query term counts as naming one word of a breadcrumb.
 
-    Prefixes cover the abbreviations ("Ch" for "Chapter") and run-together
-    course codes ("STAT 231" against a "Stat231(1)" notebook) that exact
-    matching misses. Edit similarity then covers typos and OCR drift — but
-    never for anything carrying a digit, because "STAT230" and "STAT231" are
-    one edit apart and are different courses.
+    Prefixes cover the abbreviations and plurals ("lecture" for "Lectures")
+    that exact matching misses. Edit similarity then covers typos and OCR
+    drift — but never for anything carrying a digit, because "STAT230" and
+    "STAT231" are one edit apart and are different courses.
     """
     if term == word:
         return True
@@ -416,17 +428,28 @@ def _breadcrumb_word_matches(term: str, word: str) -> bool:
     )
 
 
+def _term_matches_breadcrumb(term: str, candidates: set[str], atoms: set[str]) -> bool:
+    """Whether one query term names some part of a breadcrumb."""
+    parts = _atoms(term)
+    if len(parts) > 1:
+        # A term that splits is a course code or a "Ch4"; every piece has to
+        # land, and after splitting there is nothing left to be fuzzy about.
+        return all(part in atoms for part in parts)
+    # Exact hits are the common case and settle in one lookup; only terms that
+    # miss outright are worth comparing word by word.
+    return term in candidates or any(
+        _breadcrumb_word_matches(term, candidate) for candidate in candidates
+    )
+
+
 def _count_breadcrumb_matches(terms: list[str], path: PageWithPath) -> int:
-    """How many of `terms` match a word in a page's breadcrumb."""
+    """How many of `terms` name a word in a page's breadcrumb."""
     if not terms:
         return 0
     words = {match.group(0).lower() for match in _TERM_RE.finditer(_breadcrumb(path))}
-    return sum(
-        1 for term in terms
-        # Exact hits are the common case and settle in one lookup; only terms
-        # that miss outright are worth comparing word by word.
-        if term in words or any(_breadcrumb_word_matches(term, word) for word in words)
-    )
+    atoms = {atom for word in words for atom in _atoms(word)}
+    candidates = words | atoms
+    return sum(1 for term in terms if _term_matches_breadcrumb(term, candidates, atoms))
 
 
 def _fallback_terms(query: str) -> list[str]:
