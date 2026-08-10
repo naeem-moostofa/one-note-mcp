@@ -1,9 +1,9 @@
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import User
-from app.schemas import UserCreate, UserResponse
+from app.schemas import UserCreate, UserResponse, UserUpdate
 
 
 class UserRepository:
@@ -13,6 +13,11 @@ class UserRepository:
     async def get_by_id(self, user_id: int) -> UserResponse | None:
         row = await self.session.get(User, user_id)
         return UserResponse.model_validate(row) if row else None
+
+    async def update(self, user_id: int, data: UserUpdate) -> None:
+        await self.session.execute(
+            update(User).where(User.id == user_id).values(**data.model_dump(exclude_unset=True))
+        )
 
     async def upsert(self, data: UserCreate) -> UserResponse:
         insert_statement = pg_insert(User).values(**data.model_dump())

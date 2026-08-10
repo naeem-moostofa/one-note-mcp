@@ -88,6 +88,11 @@ class User(Base):
     email = Column(String, unique=True, nullable=False)
     display_name = Column(SanitizedText, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    # False until the MCP first-run walkthrough has shown this user their notebook list.
+    # See plans/mcp-notebook-management-tools.md.
+    walkthrough_completed = Column(
+        Boolean, nullable=False, server_default=text("false"), default=False
+    )
 
 
 class OAuthLoginFlow(Base):

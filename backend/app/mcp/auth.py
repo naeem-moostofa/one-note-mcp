@@ -26,6 +26,7 @@ from app.services.mcp_connection_service import MCPConnectionService
 # providers might stash in the same dict.
 _CLAIM_CONNECTION_ID = "onenote_mcp_connection_id"
 _CLAIM_ALLOWED_NOTEBOOK_IDS = "onenote_mcp_allowed_notebook_ids"
+_CLAIM_WALKTHROUGH_COMPLETED = "onenote_mcp_walkthrough_completed"
 
 
 class MCPConnectionTokenVerifier(TokenVerifier):
@@ -52,6 +53,7 @@ class MCPConnectionTokenVerifier(TokenVerifier):
             claims={
                 _CLAIM_CONNECTION_ID: scope.connection_id,
                 _CLAIM_ALLOWED_NOTEBOOK_IDS: scope.allowed_notebook_ids,
+                _CLAIM_WALKTHROUGH_COMPLETED: scope.walkthrough_completed,
             },
         )
 
@@ -71,4 +73,5 @@ def current_scope() -> ResolvedMCPConnection:
         connection_id=access.claims[_CLAIM_CONNECTION_ID],
         user_id=int(access.client_id),
         allowed_notebook_ids=list(access.claims[_CLAIM_ALLOWED_NOTEBOOK_IDS]),
+        walkthrough_completed=bool(access.claims.get(_CLAIM_WALKTHROUGH_COMPLETED, False)),
     )

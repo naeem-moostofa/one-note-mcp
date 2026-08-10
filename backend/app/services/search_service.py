@@ -24,6 +24,7 @@ from __future__ import annotations
 import base64
 import re
 import zlib
+from collections import defaultdict
 from difflib import SequenceMatcher
 
 from pydantic import BaseModel
@@ -43,7 +44,7 @@ from app.schemas import (
 
 # Half-width of the window cut around each match. A snippet is therefore roughly
 # SNIPPET_HALF_WIDTH * 2 characters — long enough to judge relevance, short
-# enough that thirty of them stay cheap.
+# enough that a full response's worth of them stays cheap.
 SNIPPET_HALF_WIDTH = 100
 
 # Ceiling on a snippet once overlapping windows have been absorbed into it. A
@@ -52,8 +53,8 @@ SNIPPET_HALF_WIDTH = 100
 MAX_SNIPPET_CHARS = 400
 
 # Response shape. None of these are caller-tunable: the server owns the budget.
-MAX_SNIPPETS = 30
-MAX_SNIPPETS_PER_PAGE = 10
+MAX_SNIPPETS = 12
+MAX_SNIPPETS_PER_PAGE = 7
 RESPONSE_BUDGET_CHARS = 9000
 
 # The handle, plus JSON field names, quotes, separators and escaping, around one
@@ -102,11 +103,18 @@ MIN_FALLBACK_TERM_LENGTH = 4
 # Characters added on each side per expansion step.
 EXPAND_STEP_CHARS = 750
 
+# Expansion's own budget. Higher than RESPONSE_BUDGET_CHARS because expanded
+# snippets are meant to be long — this is the ceiling that stops a large batch,
+# or repeated expansion of an already-wide window, from dumping a whole notebook
+# into the response. Snippets past it come back as errors rather than silently
+# vanishing, so the model knows to ask for fewer.
+EXPAND_RESPONSE_BUDGET_CHARS = 12000
+
 # Applied to the Python-side window/trigram terms only. Postgres already drops
 # stopwords when building `search_vector` and when parsing the query, but
 # snippet building bypasses that path entirely: it scans the raw `content`
 # column, which is full text. Without this filter every "to" in a 40K-char page
-# spawns a window, and those junk windows compete for the thirty slots.
+# spawns a window, and those junk windows compete for the snippet slots.
 STOPWORDS = frozenset(
     """
     a an and are as at be been but by for from had has have he her his how i if in
@@ -284,9 +292,15 @@ class SearchService:
         """
         Widen each snippet to `EXPAND_STEP_CHARS` more on either side.
 
-        Results come back in request order, each with a fresh handle for its
-        wider range. Failures are per-snippet: a malformed, out-of-scope or
-        stale handle returns an `error` snippet without failing the batch.
+        Widened windows on the same page routinely run into each other, so they
+        are merged before rendering: each overlapping run comes back once, as one
+        wider snippet, instead of once per handle repeating the shared text. The
+        result is therefore *at most* one snippet per requested handle, in request
+        order — fewer when handles merged.
+
+        Failures are per-snippet: a malformed, out-of-scope or stale handle
+        returns an `error` snippet without failing the batch, as does one dropped
+        for exceeding `EXPAND_RESPONSE_BUDGET_CHARS`.
         """
         if not snippet_ids:
             return []
@@ -299,7 +313,7 @@ class SearchService:
         contents = {path.page_id: path.content for path in paths if path.content}
         allowed = set(allowed_notebook_ids)
 
-        widened: list[tuple[str, _Window, str, PageWithPath]] = []
+        widened: list[tuple[str, int, _Window]] = []
         failures: dict[str, SearchSnippet] = {}
 
         for handle in snippet_ids:
@@ -333,20 +347,55 @@ class SearchService:
                 start=max(0, decoded_handle.start - EXPAND_STEP_CHARS),
                 end=min(len(content), decoded_handle.end + EXPAND_STEP_CHARS),
             )
-            widened.append((handle, window, content, path))
+            widened.append((handle, decoded_handle.page_id, window))
 
-        expanded = {
-            handle: SearchSnippet(
-                snippet_id=encode_handle(path.page_id, window.start, window.end, content),
-                page=_breadcrumb(path),
-                text=_clean_snippet_text(content[window.start:window.end]),
+        regions, region_by_handle = _merge_expanded(widened)
+
+        results: list[SearchSnippet] = []
+        seen_regions: set[int] = set()
+        used_chars = 0
+
+        for handle in snippet_ids:
+            failure = failures.get(handle)
+            if failure is not None:
+                results.append(failure)
+                continue
+
+            region_index = region_by_handle[handle]
+            # An earlier handle already reported on the run this one merged into
+            # — emitted it, or said it did not fit. Either way, once is enough.
+            if region_index in seen_regions:
+                continue
+            seen_regions.add(region_index)
+
+            page_id, window = regions[region_index]
+            path = path_by_id[page_id]
+            content = contents[page_id]
+            text = _clean_snippet_text(content[window.start:window.end])
+            breadcrumb = _breadcrumb(path)
+            cost = len(text) + len(breadcrumb) + _JSON_OVERHEAD_PER_SNIPPET
+
+            # Budgeted against emitted text only, so the first snippet always
+            # gets through however wide it grew — an over-budget call still
+            # answers with something rather than nothing but errors.
+            if used_chars and used_chars + cost > EXPAND_RESPONSE_BUDGET_CHARS:
+                results.append(_error_snippet(
+                    handle,
+                    "Response budget reached before this snippet. "
+                    "Expand fewer snippet_ids per call.",
+                    path=path,
+                ))
+                continue
+
+            results.append(SearchSnippet(
+                snippet_id=encode_handle(page_id, window.start, window.end, content),
+                page=breadcrumb,
+                text=text,
                 stale=_is_stale(path),
-            )
-            for handle, window, content, path in widened
-        }
+            ))
+            used_chars += cost
 
-        # Request order, so results line up with what was asked for.
-        return [failures.get(handle) or expanded[handle] for handle in snippet_ids]
+        return results
 
 
 # ---- Helpers --------------------------------------------------------------
@@ -614,6 +663,41 @@ def _assemble(
             stale=_is_stale(path),
         ))
     return snippets
+
+
+def _merge_expanded(
+    widened: list[tuple[str, int, _Window]],
+) -> tuple[list[tuple[int, _Window]], dict[str, int]]:
+    """Collapse expanded windows that run into each other on the same page.
+
+    Expansion widens each handle by `EXPAND_STEP_CHARS` on both sides
+    independently, so two snippets search returned from one page overlap
+    afterwards whenever less than twice that separated them. Returns the merged
+    regions plus, per handle, the index of the region covering it — handles
+    sharing a region share one rendering.
+    """
+    by_page: dict[int, list[tuple[str, _Window]]] = defaultdict(list)
+    for handle, page_id, window in widened:
+        by_page[page_id].append((handle, window))
+
+    regions: list[tuple[int, _Window]] = []
+    region_by_handle: dict[str, int] = {}
+
+    for page_id, entries in by_page.items():
+        # Sorted by start, one sweep suffices: a window either extends the run
+        # being built or, with real content between them, starts a new one.
+        current: _Window | None = None
+        index = -1
+        for handle, window in sorted(entries, key=lambda entry: entry[1].start):
+            if current is None or window.start > current.end:
+                current = _Window(start=window.start, end=window.end)
+                regions.append((page_id, current))
+                index = len(regions) - 1
+            else:
+                current.end = max(current.end, window.end)
+            region_by_handle[handle] = index
+
+    return regions, region_by_handle
 
 
 def _error_snippet(handle: str, message: str, path: PageWithPath | None = None) -> SearchSnippet:

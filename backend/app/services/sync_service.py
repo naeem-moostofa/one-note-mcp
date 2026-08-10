@@ -652,6 +652,10 @@ class SyncService:
         pdf_texts: list[str] = []
         for pdf_element in pdf_elements:
             name = pdf_element.attachment_name or "?"
+            if pdf_element.resource_url is None:
+                # The caller filters these out; re-check so this doesn't depend on that.
+                logger.warning("        PDF '%s' has no resource_url — skipping", name)
+                continue
             pdf_bytes = await self._graph_client.get_page_image(
                 access_token,
                 pdf_element.resource_url,

@@ -30,6 +30,7 @@ class UserResponse(BaseModel):
     email: str
     display_name: str
     created_at: datetime
+    walkthrough_completed: bool = False
 
 
 class MicrosoftConnectionResponse(BaseModel):
@@ -151,6 +152,42 @@ class NotebookWebResponse(BaseModel):
     last_modified_datetime: Optional[datetime] = None
 
 
+class NotebookSummary(BaseModel):
+    """One notebook as shown to an LLM by the MCP notebook tools.
+
+    Field names are shortened from the column names because they repeat once per
+    notebook in every response; the types match the columns exactly.
+    """
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    synced: bool  # sync_enabled — whether onenote_search can see this notebook
+    status: NotebookSyncStatus
+    last_synced_at: Optional[datetime] = None
+
+
+class NotebookSyncToolResult(BaseModel):
+    """What `onenote_sync_notebook` returns: the full list after applying the change.
+
+    Returning the list (rather than a status blurb) saves the follow-up
+    onenote_list_notebooks call the model would otherwise make. `errors` carries
+    per-notebook failures so one bad id doesn't fail the whole batch; it is omitted
+    from the wire entirely when empty.
+    """
+    notebooks: list[NotebookSummary]
+    errors: list[str] = []
+
+    @model_serializer
+    def _serialize(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "notebooks": [notebook.model_dump(mode="json") for notebook in self.notebooks]
+        }
+        if self.errors:
+            payload["errors"] = self.errors
+        return payload
+
+
 class NotebookFilter(BaseModel):
     """Query filters + pagination for GET /api/notebooks."""
     search: Optional[str] = Field(default=None, max_length=100)
@@ -192,6 +229,10 @@ class UserCreate(BaseModel):
     microsoft_oid: str
     email: str
     display_name: str
+
+
+class UserUpdate(BaseModel):
+    walkthrough_completed: Optional[bool] = None
 
 
 class MicrosoftConnectionCreate(BaseModel):
@@ -345,10 +386,14 @@ class ResolvedMCPConnection(BaseModel):
     `allowed_notebook_ids` is the intersection of the connection's stored scope
     (either all notebooks for the user, or a specific list) with the user's
     currently sync-enabled notebooks. Empty list = nothing visible.
+
+    `walkthrough_completed` rides along from the same `users` row the auth path
+    already loads, so the walkthrough gate costs no extra query per tool call.
     """
     connection_id: int
     user_id: int
     allowed_notebook_ids: list[int]
+    walkthrough_completed: bool = False
 
 
 # --- Client schemas ---

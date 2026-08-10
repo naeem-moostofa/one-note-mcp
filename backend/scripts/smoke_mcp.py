@@ -218,6 +218,22 @@ async def _run(ids: dict[str, int]) -> None:
         again = await service.expand_snippets([expanded[0].snippet_id], scope.allowed_notebook_ids)
         _assert(again[0].error is None, "the fresh handle expands again (chainable)")
 
+        # Two handles covering the same stretch of one page must come back as one
+        # snippet, not as two copies of the overlap.
+        overlapping = await service.expand_snippets(
+            [pointer.snippet_id, expanded[0].snippet_id], scope.allowed_notebook_ids
+        )
+        _assert(len(overlapping) == 1, "overlapping expansions merge into a single snippet")
+        _assert(
+            len(overlapping[0].text or "") >= len(again[0].text or ""),
+            "the merged snippet covers the union of both windows",
+        )
+
+        repeated = await service.expand_snippets(
+            [pointer.snippet_id, pointer.snippet_id], scope.allowed_notebook_ids
+        )
+        _assert(len(repeated) == 1, "the same id twice is rendered once")
+
         # A handle whose page is outside the caller's scope must not resolve.
         out_of_scope = await service.expand_snippets([pointer.snippet_id], [ids["personal_notebook"]])
         _assert(
@@ -239,7 +255,7 @@ async def _run(ids: dict[str, int]) -> None:
         batch = await service.expand_snippets(
             [pointer.snippet_id, "!!!bad!!!"], scope.allowed_notebook_ids
         )
-        _assert(len(batch) == 2, "batch returns one entry per requested id")
+        _assert(len(batch) == 2, "a batch of unmergeable ids returns one entry per id")
         _assert(batch[0].error is None and batch[1].error is not None, "batch preserves request order")
 
     # 5. get_with_context — the previously buggy method, now fixed.

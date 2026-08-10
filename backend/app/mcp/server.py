@@ -8,6 +8,7 @@ The HTTP-mounted form (`mcp_app`) is what `app/main.py` mounts at `/mcp`. The
 from fastmcp import FastMCP
 
 from app.mcp.tool_call_logging import MCPToolCallLoggingMiddleware
+from app.mcp.walkthrough_gate import WalkthroughGate
 from app.mcp.workos_auth import build_mcp_auth
 
 
@@ -22,9 +23,9 @@ mcp = FastMCP(
         "Read-only access to a user's OneNote notebooks. "
         "Call `onenote_search` with natural content words — it searches every "
         "notebook the user has enabled. Include the notebook, section or page "
-        "name in the query whenever you know it: matching a page's breadcrumb "
-        "ranks it higher, which is what keeps an unrelated notebook out of the "
-        "results. It "
+        "name alongside those words whenever you know it: matching a page's "
+        "breadcrumb ranks it higher, which is what keeps an unrelated notebook "
+        "out of the results — but a name on its own finds nothing. It "
         "returns many short snippets: read them, pick the relevant ones, and "
         "call `onenote_expand_snippets` with their `snippet_id`s to get more "
         "context. Expand rather than re-searching when you have already found "
@@ -32,6 +33,9 @@ mcp = FastMCP(
     ),
 )
 mcp.add_middleware(MCPToolCallLoggingMiddleware())
+# Gates the content tools until a user has seen the first-run walkthrough. Added after
+# the logging middleware so a gated call is still logged.
+mcp.add_middleware(WalkthroughGate())
 
 # Importing the tools module registers the @mcp.tool decorators on the instance
 # above. Must come after `mcp` is defined and before `mcp_app` is built.

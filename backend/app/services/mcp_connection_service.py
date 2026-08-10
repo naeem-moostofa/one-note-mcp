@@ -21,6 +21,7 @@ from app.core.config import settings
 from app.core.exceptions import ForbiddenError, InvalidRequestError, ResourceNotFoundError
 from app.repositories.mcp_connection_repository import MCPConnectionRepository
 from app.repositories.notebook_repository import NotebookRepository
+from app.repositories.user_repository import UserRepository
 from app.schemas import (
     MCPConnectionCreate,
     MCPConnectionCreatedResponse,
@@ -44,6 +45,7 @@ class MCPConnectionService:
         self._session = session
         self._repo = MCPConnectionRepository(session)
         self._notebook_repo = NotebookRepository(session)
+        self._user_repo = UserRepository(session)
 
     async def resolve_token(self, raw_token: str) -> ResolvedMCPConnection | None:
         """Hash, look up, check revoked, intersect scope with sync-enabled notebooks,
@@ -66,10 +68,12 @@ class MCPConnectionService:
             MCPConnectionUpdate(last_used_at=datetime.now(timezone.utc)),
         )
 
+        user = await self._user_repo.get_by_id(connection.user_id)
         return ResolvedMCPConnection(
             connection_id=connection.id,
             user_id=connection.user_id,
             allowed_notebook_ids=allowed,
+            walkthrough_completed=user.walkthrough_completed if user else False,
         )
 
     async def create(

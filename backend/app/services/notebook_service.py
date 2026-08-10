@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import ConflictError, ForbiddenError, ResourceNotFoundError
+from app.core.exceptions import AppError, ConflictError, ForbiddenError, ResourceNotFoundError
 from app.models import (
     MicrosoftConnectionStatus,
     NotebookSyncStatus,
@@ -21,6 +21,7 @@ _MANUAL_JOB_PRIORITY = 100
 from app.schemas import (
     NotebookFilter,
     NotebookResponse,
+    NotebookSummary,
     NotebookUpdate,
     NotebookWebResponse,
     PaginatedResponse,
@@ -58,6 +59,43 @@ class NotebookService:
             limit=page.limit,
             offset=page.offset,
         )
+
+    @staticmethod
+    def _to_summary(notebook: NotebookResponse) -> NotebookSummary:
+        return NotebookSummary(
+            id=notebook.id,
+            name=notebook.display_name,
+            synced=notebook.sync_enabled,
+            status=notebook.sync_status,
+            last_synced_at=notebook.last_synced_at,
+        )
+
+    async def list_summaries(self, user_id: int) -> list[NotebookSummary]:
+        """MCP: every notebook the user has, enabled or not. Unpaginated — a model
+        doesn't need paging, and the envelope would only cost tokens."""
+        notebooks = await self._notebook_repo.list_by_user(user_id)
+        return [self._to_summary(notebook) for notebook in notebooks]
+
+    async def set_sync_and_enqueue(
+        self, user_id: int, notebook_ids: list[int], enabled: bool
+    ) -> tuple[list[NotebookSummary], list[str]]:
+        """MCP: apply a sync toggle to a batch, then return the whole list plus per-notebook errors.
+
+        Wraps the existing single-notebook methods rather than replacing them — the web
+        routers still call those directly. Failures are collected per notebook so one bad
+        id doesn't sink the batch, matching how onenote_expand_snippets reports partial
+        failure. Returning the full list saves the follow-up list call."""
+        errors: list[str] = []
+        for notebook_id in notebook_ids:
+            try:
+                await self.set_sync_enabled(user_id, notebook_id, enabled)
+                if enabled:
+                    # Enqueue-only and idempotent; commits internally.
+                    await self.start_notebook_sync(user_id, notebook_id)
+            except AppError as error:
+                errors.append(f"notebook {notebook_id}: {error}")
+        await self._session.commit()
+        return await self.list_summaries(user_id), errors
 
     async def set_sync_enabled(self, user_id: int, notebook_id: int, enabled: bool) -> NotebookWebResponse:
         """Flip sync_enabled — 404 if the notebook doesn't exist, 403 if it isn't owned.

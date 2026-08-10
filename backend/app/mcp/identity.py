@@ -68,4 +68,5 @@ async def resolve_jwt_identity(user_id: int, session: AsyncSession) -> ResolvedM
         connection_id=_WEB_CONNECTION_SENTINEL,
         user_id=user_id,
         allowed_notebook_ids=allowed,
+        walkthrough_completed=user.walkthrough_completed,
     )

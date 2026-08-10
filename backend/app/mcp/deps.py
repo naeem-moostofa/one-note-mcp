@@ -1,7 +1,7 @@
 """
 FastMCP dependencies for the OneNote MCP tools.
 
-Right now there's just one — a per-request DB session with commit-on-success /
+`get_db_session` is a per-request DB session with commit-on-success /
 rollback-on-error semantics. Tools declare it via `session: AsyncSession =
 Depends(get_db_session)`; FastMCP resolves it before the tool body runs and
 runs the teardown (commit or rollback) after the body returns or raises.
