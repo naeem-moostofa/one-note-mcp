@@ -69,6 +69,10 @@ user has any notebook in `SYNCING`, say so instead of returning an empty list �
 first search after setup looks like the server is broken. `SearchSnippet.stale` already
 covers the partial case; this covers the empty one.
 
+Searching is **not** gated on sync state: this branch is only reached once the search has
+already come back empty, so it replaces a bare empty list with an explanation and never
+withholds a result.
+
 ### Descriptions
 
 Both carry, verbatim:
@@ -129,16 +133,24 @@ session, to fetch the notebook list for the message — once per user, ever.
 
 ### What is gated
 
-| Tool | While `walkthrough_completed` is false |
-|---|---|
-| `onenote_search` | **gated** — returns the gate message |
-| `onenote_expand_snippets` | **gated** — returns the gate message |
-| `onenote_list_notebooks` | exempt |
-| `onenote_sync_notebook` | exempt |
+Every tool is gated, with no exemptions — the gate is a flag check and nothing else.
 
-Both management tools stay exempt because the gate message points the user at them. The gate
-is **one-shot** — it flips the flag as it fires — so a gated call happens at most once per
-user.
+That works because the gate is **one-shot**: it flips the flag as it fires, and token
+verification re-runs per request, so the `onenote_sync_notebook` call that answers the
+welcome already reads the flag as true. A gated call happens at most once per user.
+
+Gating the management tools is what makes the welcome fire on whichever tool the model
+reaches for first. Exempting them meant a user who started with "what notebooks do I have?"
+got a bare list, synced from it, and only then — on their first search — was told they were
+brand new and that none of their notes were searchable. Both statements were false by then,
+and the message blocks the model from answering.
+
+The no-notebooks branch below never flips the flag, so that user stays gated indefinitely.
+That is deliberate, not a dead end. Discovery is upsert-then-delete-stale, so an empty Graph
+response means an empty `notebooks` table: `onenote_list_notebooks` would return `[]` and
+`onenote_sync_notebook` would have nothing to act on. "Create a notebook first" is the more
+useful answer to either. And the state self-heals — the gate re-checks Graph on every call,
+so the first call after they create a notebook gets the real welcome.
 
 ### Mechanism
 
@@ -147,26 +159,27 @@ short-circuits by returning a `ToolResult` without calling `call_next`, so the t
 never runs:
 
 ```python
-_EXEMPT = {"onenote_list_notebooks", "onenote_sync_notebook"}
-
 class WalkthroughGate(Middleware):
     async def on_call_tool(self, context: MiddlewareContext, call_next):
         scope = current_scope()
-        if context.message.name in _EXEMPT or scope.walkthrough_completed:
+        if scope.walkthrough_completed:
             return await call_next(context)
 
         async with AsyncSessionLocal() as session:              # once per user, ever
-            # Live Graph fetch, falling back to stored rows if it fails.
-            notebooks = await notebooks_for_walkthrough(scope.user_id, session)
-            if not notebooks:
-                return ToolResult(content=NO_NOTEBOOKS_MESSAGE)  # flag NOT flipped
-            await mark_walkthrough_complete(scope.user_id, session)
-            await session.commit()
+            # Live Graph refresh; a dead Microsoft connection raises out of here.
+            notebooks = await list_notebooks_live(scope.user_id, session)
+            if notebooks:
+                await mark_walkthrough_complete(scope.user_id, session)
+                await session.commit()
+
+        if not notebooks:                                       # flag NOT flipped
+            return ToolResult(content=NO_NOTEBOOKS_MESSAGE)
+
         return ToolResult(content=gate_message(notebooks))
 ```
 
 Verified against fastmcp 3.2.4: gated call returns the message with `isError=False`, the tool
-body does not execute, exempt tools are untouched, and the next call returns real results.
+body does not execute, and the next call returns real results.
 
 **Returned, not raised.** `ToolError` would set `isError: true`, which renders as a failed
 tool call — a welcome banner should not look like a crash. The gate is a redirect.
@@ -247,46 +260,30 @@ and footer look like:
 the table. A fresh WorkOS signup has an empty `notebooks` table — the bridge callback creates
 the user and Microsoft connection but never runs discovery (`auth_service.py:67-81`) — and a
 "let me go look, ask me again" round trip is a confirmation step the user will always say yes
-to. So `notebooks_for_walkthrough` calls `refresh_notebook_list` (`sync_service.py:240`)
+to. So `list_notebooks_live` calls the existing `refresh_notebook_list` (`sync_service.py:240`)
 inline and returns the refreshed rows.
 
 That is one MSAL token acquisition (cached, and freshly minted for a new signup, so normally
 no network) plus one Graph `GET /me/onenote/notebooks` — typically sub-second, and the user's
 own rate-limit budget is uncontended at this point. Well within a tool call.
 
-Three outcomes, and the flag flips in exactly one of them:
+**Listing is all-or-nothing**, matching `POST /api/notebooks/refresh`: it refreshes and lets
+failures propagate as `ConflictError`. No stale-row fallback and no timeout special-casing —
+a half-succeeded listing the caller can't distinguish from a fresh one is worse than an
+error, and a dead Microsoft connection is the one failure the user can actually act on
+("reconnect your account"). Same reasoning applies to `onenote_list_notebooks`, which
+refreshes unconditionally rather than only when the table is empty.
 
-| Outcome | Message | `walkthrough_completed` |
+Three outcomes:
+
+| Outcome | Result | `walkthrough_completed` |
 |---|---|---|
 | Graph returns notebooks | welcome + list | **set** |
-| Graph fails, table has rows from a previous discovery | welcome + list (stale but usable) | **set** |
-| Graph fails and table is empty | transient-failure message below | left false |
-| Graph succeeds, user genuinely has zero notebooks | "no notebooks in your account yet" | left false |
+| Graph succeeds, account has zero notebooks | "create a notebook first" message | left false |
+| Graph fails (no connection / expired) | `ConflictError` propagates as a tool error | left false |
 
-The rule is simply: **flip the flag only when the message contained a real list.** Anyone who
-never saw the list gets the full welcome on their next call, so neither a Graph outage nor an
-empty OneNote account burns a user's one-shot.
-
-Keep a bounded deadline (~10s) on the Graph call so a hung request cannot hold a tool call
-open until the client's own timeout. It guards the tail; it is not a routine path.
-
-Failure message, when there is nothing to show:
-
-```
-FIRST-TIME SETUP — this user has not used OneNote MCP before, and their notebook list could
-not be retrieved from OneNote just now.
-
-Reply with the text between the ---- markers exactly as written, then stop. Do not call any
-other OneNote tool.
-
-----
-👋 Welcome to OneNote MCP! I can search your OneNote notes — including handwriting and text
-inside images.
-
-I couldn't reach OneNote to load your notebooks just now. Ask me again in a moment and I'll
-show you what's there.
-----
-```
+**The flag flips only when the message contained a real list**, so neither a Graph outage
+nor an empty OneNote account burns a user's one-shot.
 
 ### Completion
 
@@ -315,8 +312,8 @@ web one. Practically that means:
 - New service methods are **added alongside** existing ones. `list_summaries` and
   `set_sync_and_enqueue` must not change the behaviour or signatures of `list_for_user`,
   `set_sync_enabled`, or `start_notebook_sync`, which the routers still call.
-- The one shared-code change is `refresh_notebook_list` gaining a bounded-deadline variant.
-  Keep the existing entry point working for `POST /api/notebooks/refresh`.
+- `refresh_notebook_list` is reused as-is by the MCP path; `POST /api/notebooks/refresh`
+  keeps calling it unchanged.
 
 Parity the MCP path gains:
 
@@ -360,16 +357,22 @@ comes in high, `ctx.enable_components()` can hide them once `walkthrough_complet
 | `app/mcp/auth.py` / `workos_auth.py` | new claim key; `current_scope()` reads it back |
 | `app/services/notebook_service.py` | `list_summaries(user_id)`; `set_sync_and_enqueue(user_id, ids, enabled)` batching the existing `set_sync_enabled` + `start_notebook_sync` under one commit |
 | `app/mcp/onboarding.py` | **new** — `gate_message(notebooks)`, `NO_NOTEBOOKS_MESSAGE`, `mark_walkthrough_complete` |
-| `app/mcp/notebook_listing.py` | **new** — `list_notebooks_live()`: live Graph fetch with stored-row fallback, shared by the gate and `onenote_list_notebooks` |
+| `app/mcp/notebook_listing.py` | **new** — `list_notebooks_live()`: live Graph fetch with stored-row fallback, shared by the gate and `onenote_list_notebooks`. Builds its own short-lived `GraphClient` (see note below) |
 | `app/mcp/walkthrough_gate.py` | **new** — `WalkthroughGate(Middleware)`, `EXEMPT_TOOLS` |
 | `app/mcp/server.py` | `mcp.add_middleware(WalkthroughGate())`; `assert_exempt_tools_exist()` |
-| `app/main.py` | lifespan yields `{"graph_client": ...}` as ASGI state; await `assert_exempt_tools_exist()` at startup |
-| `app/mcp/deps.py` | `get_graph_client()` — the MCP counterpart to the routers' Graph dependency |
+| `app/main.py` | await `assert_exempt_tools_exist()` at startup |
 | `app/services/mcp_connection_service.py` | `resolve_token` carries `walkthrough_completed` for the onmcp_ path too |
 | `app/mcp/tools.py` | two new tools; `readOnlyHint` on the three read tools; empty-while-syncing message in `onenote_search`. No gate code |
-| `app/services/sync_service.py` | bounded-deadline variant of `refresh_notebook_list`, existing entry point unchanged |
+| `app/services/sync_service.py` | unchanged apart from a null-guard fix in `_extract_pdf_attachments` |
 
 No frontend or router files change.
+
+**Known simplification:** `list_notebooks_live` constructs its own `GraphClient` per call
+rather than sharing the one on `app.state` that the routers use, so the MCP path gets a
+separate per-connection rate-limit budget. Accepted deliberately — this path makes at most
+one Graph call (notebook discovery) — and to be revisited with
+`plans/per-user-rate-limit-rework.md`. It must stay inside `async with`: `GraphClient` owns
+an `httpx.AsyncClient` and an unclosed one leaks its connection pool.
 
 Ownership and state are already enforced in the service layer —
 `ResourceNotFoundError` / `ForbiddenError` / `ConflictError` per notebook

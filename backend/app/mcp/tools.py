@@ -125,7 +125,7 @@ async def onenote_list_notebooks(
 ) -> list[NotebookSummary]:
     """Lists the user's OneNote notebooks and whether each one is synced.
 
-    Only call this tool when the user explicitly asks to see, choose, or sync their notebooks. Never call it to answer a question about note content — `onenote_search` already searches every notebook the user has synced, so listing them first is not a prerequisite for answering anything.
+    Only call this tool when the user explicitly asks to see, choose, or sync their notebooks. Never call it to answer a question about note content — use `onenote_search` for that.
 
     Each notebook has an `id` (pass these to `onenote_sync_notebook`), a `name`, `synced`
     (whether `onenote_search` can see it at all), and a `status`: PENDING, SYNCING, FRESH,

@@ -68,7 +68,9 @@ Nothing is searchable until you pick which notebooks to sync. Here's what I can 
 {notebook_lines}
 
 Which ones would you like me to sync? Say "all", or just give me the numbers.
-It takes a few minutes per notebook, and you can add or remove them any time.
+It takes a few minutes per notebook, and you can add or remove them any time. 
+
+Any notebooks you select will automatically sync daily and you can tell me re-sync anytime.
 ----
 
 When they answer, map their choice to these notebook IDs and call `onenote_sync_notebook`:

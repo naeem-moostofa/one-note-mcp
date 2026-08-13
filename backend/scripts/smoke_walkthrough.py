@@ -9,7 +9,9 @@ Verifies:
   - The flag write SURVIVES the gated call — the second call returns real results
     (the regression this test exists for: an in-body gate that raised would have had
     the session rolled back and re-welcomed the user forever)
-  - Exempt tools are never gated
+  - Management tools are gated too, so the welcome fires on whichever tool the model
+    reaches for first — there are no exemptions
+  - The no-notebooks branch gates everything and leaves the flag false
   - onenote_sync_notebook enables + enqueues, and returns the full updated list
   - Per-notebook errors don't sink the batch
 
@@ -26,7 +28,7 @@ from unittest.mock import patch
 
 import mcp.types as mt
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from app.core.database import AsyncSessionLocal, engine
 from app.core.exceptions import ConflictError
@@ -102,6 +104,23 @@ async def cleanup(user_id: int) -> None:
 async def flag_of(user_id: int) -> bool:
     async with AsyncSessionLocal() as session:
         return bool(await session.scalar(select(User.walkthrough_completed).where(User.id == user_id)))
+
+
+async def set_flag(user_id: int, value: bool) -> None:
+    """Rewind the one-shot so a later call can be observed being gated."""
+    async with AsyncSessionLocal() as session:
+        await session.execute(
+            update(User).where(User.id == user_id).values(walkthrough_completed=value)
+        )
+        await session.commit()
+
+
+async def drop_notebooks(user_id: int) -> None:
+    """Leave the user with an empty OneNote account (jobs first — they reference notebooks)."""
+    async with AsyncSessionLocal() as session:
+        await session.execute(delete(SyncJob).where(SyncJob.user_id == user_id))
+        await session.execute(delete(Notebook).where(Notebook.user_id == user_id))
+        await session.commit()
 
 
 @asynccontextmanager
@@ -185,6 +204,21 @@ async def main() -> None:
                 second_text[:80],
             )
 
+            # Management tools are gated too — the welcome has to fire on whichever tool
+            # the model reaches for first, or a user who starts by listing onboards
+            # themselves and gets told they're brand new afterwards.
+            await set_flag(user_id, False)
+            await refresh()
+            gated_list = await client.call_tool("onenote_list_notebooks", {})
+            gated_list_text = text_of(gated_list)
+            check(
+                "first-time onenote_list_notebooks is gated",
+                "Welcome to OneNote MCP" in gated_list_text,
+                gated_list_text[:80],
+            )
+            check("gating a management tool flips the flag", await flag_of(user_id) is True)
+            await refresh()
+
             listed = await client.call_tool("onenote_list_notebooks", {})
             listed_payload = json.loads(text_of(listed))
             check("list returns both notebooks", len(listed_payload) == 2, str(listed_payload))
@@ -226,6 +260,28 @@ async def main() -> None:
                 "error names the actual cause",
                 "Microsoft connection" in failed_text,
                 failed_text[:90],
+            )
+
+        # An empty OneNote account: every tool gets the "create a notebook first" message
+        # and the flag stays false, so the real welcome still lands once they have one.
+        await drop_notebooks(user_id)
+        await set_flag(user_id, False)
+        async with scoped(user_id), graph_refresh(True), Client(mcp) as client:
+            empty = await client.call_tool("onenote_search", {"query": "anything"})
+            empty_text = text_of(empty)
+            check(
+                "content tool gets the no-notebooks welcome",
+                "aren't any notebooks" in empty_text,
+                empty_text[:90],
+            )
+            check("no-notebooks path leaves the flag false", await flag_of(user_id) is False)
+
+            listing = await client.call_tool("onenote_list_notebooks", {})
+            listing_text = text_of(listing)
+            check(
+                "management tool gets it too — no exemptions",
+                "aren't any notebooks" in listing_text,
+                listing_text[:90] or "<empty list>",
             )
     finally:
         await cleanup(user_id)
