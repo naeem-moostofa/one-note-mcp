@@ -66,8 +66,7 @@ def release_free_memory() -> None:
     """Hand glibc's free arena pages back to the OS.
 
     Sync allocates large short-lived image/PDF buffers. glibc keeps those pages after Python frees
-    them, so idle memory stays pinned at the sync high-water mark and is billed 24/7. See
-    plans/railway-cost-investigation.md.
+    them, so idle memory stays pinned at the sync high-water mark and is billed 24/7.
     """
     if _malloc_trim is None:
         return
