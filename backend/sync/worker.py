@@ -16,7 +16,9 @@ queue itself stays safe (SKIP LOCKED); the limiter does not.
 
 import argparse
 import asyncio
+import ctypes
 import logging
+import mmap
 import random
 import signal
 import sys
@@ -39,6 +41,41 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
+
+
+try:
+    _libc = ctypes.CDLL("libc.so.6")
+    _malloc_trim = _libc.malloc_trim
+    _malloc_trim.argtypes = [ctypes.c_size_t]
+    _malloc_trim.restype = ctypes.c_int
+except (OSError, AttributeError):
+    _malloc_trim = None  # musl or non-Linux: nothing to trim, calls below become no-ops
+
+
+def _resident_memory_mb() -> float | None:
+    """Current RSS in MB, or None where /proc is unavailable."""
+    try:
+        with open("/proc/self/statm") as statm:
+            resident_pages = int(statm.read().split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+    return resident_pages * mmap.PAGESIZE / 1024 / 1024
+
+
+def release_free_memory() -> None:
+    """Hand glibc's free arena pages back to the OS.
+
+    Sync allocates large short-lived image/PDF buffers. glibc keeps those pages after Python frees
+    them, so idle memory stays pinned at the sync high-water mark and is billed 24/7. See
+    plans/railway-cost-investigation.md.
+    """
+    if _malloc_trim is None:
+        return
+    before = _resident_memory_mb()
+    _malloc_trim(0)
+    after = _resident_memory_mb()
+    if before is not None and after is not None:
+        logger.info("malloc_trim: %.1f MB -> %.1f MB (released %.1f MB)", before, after, before - after)
 
 
 def retry_delay_seconds(attempts: int) -> float:
@@ -117,6 +154,7 @@ class SyncWorker:
         finally:
             stop_heartbeat.set()
             await heartbeat
+            release_free_memory()
 
     async def _run_notebook_content(self, job: SyncJobResponse) -> None:
         async with AsyncSessionLocal() as session:
