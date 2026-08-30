@@ -314,7 +314,7 @@ code. That is the floor of the stack, not a defect. Measured worker breakdown:
 (Down from 143.8 MB because (5)/(6) made `fitz` load lazily — the worker now pays PyMuPDF only on
 its first PDF.)
 
-### (8) Set the malloc vars on the web service too — **reverses earlier advice**
+### (8) ✅ APPLIED 08-30 — malloc vars on the web service too (**reverses earlier advice**)
 
 This file previously said not to, because the web floor was flat. **It is no longer flat.** Since
 its 08-27 restart it has stepped 0.182 → 0.223 → 0.238 → 0.287 → 0.267 with partial returns — the
@@ -323,7 +323,7 @@ medium-sized short-lived buffers (page-content strings, JSON responses), which f
 same way image buffers do. Same zero-risk env vars; the CPU objection still does not apply at
 0.002 vCPU.
 
-### (9) Replace the Vision gRPC client with REST over httpx — ~19 MB
+### (9) ✅ APPLIED 08-30 — Vision gRPC client replaced with REST over httpx (~18 MB)
 
 `ocr_client.py` uses `vision.ImageAnnotatorClient` with **API-key** auth
 (`ClientOptions(api_key=...)`). That same call is available over REST at
@@ -335,6 +335,13 @@ the build (faster cold starts, smaller image). Response mapping is
 
 Realistic floor with (6), (8), (9) all shipped: **~365 MB**, vs 544 MB today. Still $0 on the
 invoice while usage stays under the $5 allowance.
+
+**Status 08-30:** all three done. (6) and (9) are on branch `perf/reduce-idle-memory` awaiting
+merge — measured web imports 186.5 → 151.1 MB and worker imports 118.6 → 100.5 MB. (8) is set on
+the `one-note-mcp` service with `--skip-deploys`, so the merge picks it up in one rollout. The
+Vision REST swap was verified against the live API (identical text on plain / single-line / blank
+images) and `uv lock` dropped google-cloud-vision, grpcio, protobuf, proto-plus,
+googleapis-common-protos, grpcio-status, pyasn1 and pyasn1-modules.
 
 
 ## Two follow-ups, measured
