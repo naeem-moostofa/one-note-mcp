@@ -12,7 +12,6 @@ from app.core.config import settings
 from app.core.exceptions import AppError
 from app.mcp.server import mcp_app
 from app.routers import auth, mcp_connections, me, notebooks, oauth_bridge
-from sync.worker import SyncWorker
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +52,9 @@ async def lifespan(app: FastAPI):
         # Optionally drain the sync queue in-process so a UI sync starts right away without a
         # separate `python -m sync.worker`. Gated by config because it only preserves the
         # single-Graph-executor invariant at one web replica with no standalone worker/cron.
+        if settings.SYNC_WORKER_IN_PROCESS:
+            from sync.worker import SyncWorker  # deferred: pulls the image/OCR stack
+
         worker = SyncWorker() if settings.SYNC_WORKER_IN_PROCESS else None
         worker_task = (
             asyncio.create_task(worker.run(install_signal_handlers=False)) if worker else None

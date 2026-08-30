@@ -19,7 +19,6 @@ dependencies = [
     "httpx",
     "tenacity",
     "pillow",
-    "google-cloud-vision",
     "beautifulsoup4",
     "pymupdf>=1.27.2.3",
 ]

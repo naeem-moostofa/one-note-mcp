@@ -1,12 +1,12 @@
 import asyncio
 import logging
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.graph_client import GraphClient, GraphConnectionKey, composite_page
 from app.clients.msal_client import MSALClient
-from app.clients.ocr_client import OCRClient
 from app.core.config import settings
 from app.core.encryption import decrypt, encrypt
 from app.core.exceptions import ConflictError, MSALAuthError
@@ -33,7 +33,9 @@ from app.schemas import (
     SectionResponse,
     SectionSyncPlan,
 )
-from app.utils.pdf_extract import extract_pdf, merge_pdf_text
+
+if TYPE_CHECKING:
+    from app.clients.ocr_client import OCRClient
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +63,7 @@ class SyncService:
         session: AsyncSession,
         graph_client: GraphClient,
         msal_client: MSALClient,
-        ocr_client: OCRClient | None = None,
+        ocr_client: "OCRClient | None" = None,
         force: bool = False,
         page_worker_concurrency: int = settings.SYNC_PAGE_WORKER_CONCURRENCY,
     ) -> None:
@@ -644,11 +646,15 @@ class SyncService:
     ) -> list[str]:
         """Fetch each PDF printout's source file **once** and extract its text locally.
 
-        One Graph `$value` request per PDF (vs one per rasterized page today). PyMuPDF text +
-        per-page render run in a worker thread (`fitz.Document` is not thread-safe); the figure
-        pages it flags are OCR'd sequentially here — the Vision quota is separate from the Graph
-        budget. See plans/attachment-fetch-optimization.md (and its "Future optimizations" note on
-        fanning the OCR out if per-page latency becomes the bottleneck)."""
+        One Graph `$value` request per PDF (vs one per rasterized page today). The text pass and
+        each page render run in a worker thread (`fitz.Document` is not thread-safe); the figure
+        pages it flags are rendered and OCR'd one at a time here, so only one PNG is ever live —
+        the Vision quota is separate from the Graph budget. See
+        plans/attachment-fetch-optimization.md (and its "Future optimizations" note on fanning the
+        OCR out if per-page latency becomes the bottleneck)."""
+        # Imported here so the web process, which never OCRs, does not pay PyMuPDF at startup.
+        from app.utils.pdf_extract import extract_pdf_text, merge_pdf_text, render_pdf_page
+
         pdf_texts: list[str] = []
         for pdf_element in pdf_elements:
             name = pdf_element.attachment_name or "?"
@@ -664,20 +670,27 @@ class SyncService:
             logger.info("        PDF '%s': fetched %d bytes", name, len(pdf_bytes))
 
             extraction = await asyncio.to_thread(
-                extract_pdf,
+                extract_pdf_text,
                 pdf_bytes,
-                render_dpi=settings.SYNC_PDF_RENDER_DPI,
                 text_threshold=settings.SYNC_PDF_OCR_TEXT_THRESHOLD,
             )
 
             ocr_by_index: dict[int, str] = {}
             if self._ocr_client is not None:
-                for index, png_bytes in extraction.renders_to_ocr:
+                for index in extraction.ocr_page_indices:
+                    # Rendered here rather than up front so only one page image is ever live.
+                    png_bytes = await asyncio.to_thread(
+                        render_pdf_page,
+                        pdf_bytes,
+                        index,
+                        render_dpi=settings.SYNC_PDF_RENDER_DPI,
+                    )
                     ocr_by_index[index] = await self._ocr_client.run_ocr_async(png_bytes)
-            elif extraction.renders_to_ocr:
+                    del png_bytes
+            elif extraction.ocr_page_indices:
                 logger.info(
                     "        PDF '%s': %d page(s) need OCR but OCR client not loaded — text only",
-                    name, len(extraction.renders_to_ocr),
+                    name, len(extraction.ocr_page_indices),
                 )
 
             merged = merge_pdf_text(extraction.page_texts, ocr_by_index)

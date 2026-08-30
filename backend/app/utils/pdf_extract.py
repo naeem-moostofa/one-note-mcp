@@ -6,9 +6,13 @@ OneNote rasterizes every PDF page into its own embedded image; fetching those co
 embedded text layer (free); only pages with too little extractable text fall back to Vision OCR of a
 locally rendered page. See plans/attachment-fetch-optimization.md.
 
-This module is pure PyMuPDF/CPU work with no network — `extract_pdf` is meant to run inside
-`asyncio.to_thread` (a `fitz.Document` is not thread-safe, so one document stays on one thread). The
-caller runs the OCR calls (`renders_to_ocr`) and feeds the results back into `merge_pdf_text`.
+Extraction runs in two passes so the caller never holds more than one rendered page at a time:
+`extract_pdf_text` returns the embedded text plus the indices that need OCR, then `render_pdf_page`
+renders those pages one at a time as the caller consumes them. Both are pure PyMuPDF/CPU work with
+no network, meant to run inside `asyncio.to_thread`; each opens and closes its own document within
+that one call, so a `fitz.Document` (not thread-safe) never crosses threads. Re-opening per page is
+~0.4 ms and flat in page count — negligible beside a ~50 ms render — because the source bytes are
+already in memory. See plans/railway-cost-investigation.md.
 """
 
 import logging
@@ -30,39 +34,31 @@ _PDF_POINTS_PER_INCH = 72.0
 
 
 @dataclass
-class PdfExtraction:
-    """Result of extracting one PDF locally.
+class PdfText:
+    """Result of the text pass over one PDF.
 
-    `page_texts` is index-aligned to the PDF pages (embedded text, always kept). `renders_to_ocr`
-    holds `(page_index, png_bytes)` for the pages the detector flagged — the caller OCRs these and
-    passes the results, keyed by page index, to `merge_pdf_text`.
+    `page_texts` is index-aligned to the PDF pages (embedded text, always kept).
+    `ocr_page_indices` lists the pages the detector flagged — the caller renders each with
+    `render_pdf_page`, OCRs it, and passes the results, keyed by page index, to `merge_pdf_text`.
     """
 
     page_texts: list[str]
-    renders_to_ocr: list[tuple[int, bytes]]
+    ocr_page_indices: list[int]
 
 
-def extract_pdf(
-    pdf_bytes: bytes,
-    *,
-    render_dpi: int,
-    text_threshold: int,
-) -> PdfExtraction:
-    """Open a PDF from bytes, pull per-page embedded text, and render the pages that need OCR.
+def extract_pdf_text(pdf_bytes: bytes, *, text_threshold: int) -> PdfText:
+    """Open a PDF from bytes, pull per-page embedded text, and flag the pages needing OCR.
 
     A page is sent to OCR only when its embedded text is shorter than ``text_threshold`` — i.e. it's
     a figure/scan page with no usable text layer. (An earlier image-coverage heuristic was dropped:
     it summed overlapping image rects and so flagged text-rich decorated slides — e.g. decks with a
     per-page watermark — for needless OCR, replacing clean embedded text with noisy OCR.)
 
-    Pure CPU/PyMuPDF — no network. Rendering is done here (still on the worker thread, while the
-    document is open) so the caller only deals with PNG bytes, never the thread-unsafe document.
+    No rendering happens here: `get_pixmap` is both the slow and the memory-heavy step, so it is
+    deferred to `render_pdf_page` and paid one page at a time.
     """
-    zoom = render_dpi / _PDF_POINTS_PER_INCH
-    matrix = fitz.Matrix(zoom, zoom)
-
     page_texts: list[str] = []
-    renders_to_ocr: list[tuple[int, bytes]] = []
+    ocr_page_indices: list[int] = []
 
     with fitz.open(stream=pdf_bytes, filetype="pdf") as document:
         for index in range(document.page_count):
@@ -71,14 +67,23 @@ def extract_pdf(
             text = cast(str, page.get_text("text"))
             page_texts.append(text)
             if len(text.strip()) < text_threshold:
-                pixmap = page.get_pixmap(matrix=matrix)
-                renders_to_ocr.append((index, pixmap.tobytes("png")))
+                ocr_page_indices.append(index)
 
     logger.info(
-        "PDF extracted: %d page(s), %d need OCR (dpi=%d)",
-        len(page_texts), len(renders_to_ocr), render_dpi,
+        "PDF extracted: %d page(s), %d need OCR",
+        len(page_texts), len(ocr_page_indices),
     )
-    return PdfExtraction(page_texts=page_texts, renders_to_ocr=renders_to_ocr)
+    return PdfText(page_texts=page_texts, ocr_page_indices=ocr_page_indices)
+
+
+def render_pdf_page(pdf_bytes: bytes, page_index: int, *, render_dpi: int) -> bytes:
+    """Render one page to PNG bytes, for OCR of a figure page flagged by `extract_pdf_text`."""
+    zoom = render_dpi / _PDF_POINTS_PER_INCH
+    matrix = fitz.Matrix(zoom, zoom)
+
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as document:
+        pixmap = document.load_page(page_index).get_pixmap(matrix=matrix)
+        return pixmap.tobytes("png")
 
 
 def merge_pdf_text(page_texts: list[str], ocr_by_index: dict[int, str]) -> str:
