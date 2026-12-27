@@ -3,13 +3,15 @@
 **Draft for review · 2026-12-27.** Downtime is acceptable. The first milestone
 is a verified copy of the notes that we can search without running OCR again.
 We can retire Railway and pause there indefinitely before building the replacement.
-This document describes proposed work. No data has moved and no services have stopped.
+Source checks and a synthetic encrypted restore passed. No production export,
+shutdown or transfer has occurred. Keep account details, backup manifests and
+measurements from the live database outside this public repository.
 
 ## Who does what
 
 | Order | Codex can handle | Naeem handles |
 | --- | --- | --- |
-| 1. Prepare | Measure the database, check Neon limits, inventory secrets by name and prepare backup tools. | Choose a private backup location and retain access to its encryption key. Create or sign in to Neon Free and choose a region. |
+| 1. Prepare | Checked source size, schema, configured secret names and sync history. Tested the backup tools on synthetic data. | Choose two private backup locations and retain the recovery key. Create or sign in to Neon Free and choose a region. |
 | 2. Take offline | Stop the cron and API, drain the worker, back up Postgres and verify the restore in Neon. | Give the go-ahead to take the app offline and transfer private data. Complete sign-in prompts if needed. |
 | 3. Retire Railway | Present verification results, check for other projects on the plan and retire the approved resources. Verify billing status afterward. | Review the evidence and approve retiring the database and cancelling Hobby. Complete any account-owner confirmation. |
 | 4. Pause | Prepare Terraform, packaging, worker changes and local tests without AWS credentials. | Nothing until ready to host again. Student verification is optional. |
@@ -21,27 +23,33 @@ Git, Terraform state and logs. Use local sign-in and secure credential storage.
 
 ## First milestone — preserve the data and end Railway billing
 
-1. **Preflight while the app still works.** Measure database and index size, confirm
-   Neon Free has headroom, compare PostgreSQL versions and check
-   [pg_trgm](https://neon.com/docs/extensions/pg_trgm). Record the deployed commit,
-   Alembic revision, service settings and callback URLs. Securely preserve
-   `TOKEN_ENCRYPTION_KEY`, application secrets and provider configuration outside
-   Railway. Store recovery keys separately from the encrypted archive.
+1. **Test the destination first.** Source size fits the published [Neon Free limits](https://neon.com/docs/introduction/plans).
+   Choose [PostgreSQL 18](https://neon.com/docs/postgresql/postgres-version-support).
+   Check target capacity, direct TLS access and [pg_trgm](https://neon.com/docs/extensions/pg_trgm)
+   privileges with a disposable fixture. Test decryption with the chosen backup key.
+   Preserve service settings, callback URLs, deployed commit, provider credentials
+   and `TOKEN_ENCRYPTION_KEY` securely outside Railway. The app key protects
+   Microsoft tokens. A separate recovery key protects the archive.
 2. **Freeze once.** Disable cron and new API traffic, let in-flight jobs finish,
    then stop the worker. Disable automatic redeploys. Keep Railway Postgres
    available until verification passes. Record pending jobs and confirm there
    are no active writers, including authentication updates.
-3. **Back up all tables.** Use a version-compatible `pg_dump -Fc` through a direct
-   TLS connection. Encrypt the archive locally, verify its checksum and test
-   decryption. Keep a second encrypted copy in independent storage. Protect
-   temporary files and keep credentials out of shell history. PostgreSQL's
-   custom format alone does not encrypt the data.
+3. **Back up all tables.** Keep Postgres private. Use temporary authorized
+   [Railway SSH access](https://docs.railway.com/cli/ssh) to run the matching
+   `pg_dump -Fc` via the database service's local socket. Test binary transfer
+   with a schema-only dump first. Stream over SSH without a pseudo-terminal into
+   local age encryption. Keep stderr separate, avoid text conversion and verify
+   both exit codes. Check the encrypted archive checksum on two independent
+   copies. Verify decryption and revoke temporary SSH access. Keep credentials
+   out of command history. Custom dump format alone provides no encryption.
 4. **Restore once.** Use [Neon's dump and restore procedure](https://neon.com/docs/import/migrate-from-postgres)
    with `pg_restore --exit-on-error --no-owner --no-acl` into an empty private
-   database over its direct endpoint. Keep all schedulers, workers, Graph and
+   database over its direct endpoint. Restore before running Alembic and recreate
+   least-privilege runtime grants separately. Keep all schedulers, workers, Graph and
    Vision calls disabled. Run the checks below against the frozen source and target.
 5. **Retire Railway only after the checks pass.** If anything differs, preserve
-   the source, fix the problem and restore into a fresh target. Once approved,
+   the source, fix the problem and restore into a fresh target. If Railway resumes writes, repeat the export.
+   Confirm no other project depends on the plan. Once approved,
    retire the services and volume, cancel the [Railway Hobby subscription](https://docs.railway.com/pricing/plans)
    and verify the effective end date and final charges. Stopping compute alone
    leaves the subscription fee. No AWS deployment is required to reach this point.
@@ -50,6 +58,8 @@ Git, Terraform state and logs. Use local sign-in and secure credential storage.
 
 - [ ] Record matching schema revisions, table counts, sequence positions, notebook
   ownership, sync settings, MCP scopes, pending jobs and valid search indexes.
+  Recompute the baseline after freezing. Compare ordered per-table digests of
+  stored fields, excluding generated vectors. Keep the manifest private.
 - [ ] Compare every page by stable ID and a digest of `pages.content`, distinguishing
   null from empty. This field holds the extracted text, including OCR and PDF text.
   Compare nonempty counts and totals per notebook. Report mismatches without logging notes.
@@ -57,6 +67,10 @@ Git, Terraform state and logs. Use local sign-in and secure credential storage.
   Test the unchanged-page path with a fixture. The current code reprocesses failed
   pages, pages newer than the last sync, or pages with no notebook sync timestamp.
   A forced sync would bypass this protection.
+- [ ] Track pre-existing null and empty pages separately. A fresh notebook
+  can contain pending pages that normal incremental selection skips. Preserve
+  those IDs in the private manifest. Investigate only confirmed gaps after
+  restore. Some empty pages may contain no recognizable text.
 - [ ] Run representative full-text and trigram queries directly against both copies.
   Check that handwritten and PDF examples return the expected page IDs and text.
 - [ ] Confirm encrypted Microsoft token caches decrypt with the saved key without
@@ -86,11 +100,14 @@ A student login or AWS Builder ID is separate from a hosting account.
   with a personal email you will retain after graduation. Complete the contact,
   payment method and phone checks, select Basic support and enable root MFA.
   Under the [Free Tier terms](https://aws.amazon.com/free/free-tier-faqs/), eligible
-  new customers get $100 initially and can earn up to $100 more. Start on the
-  Free plan if it supports the proposed resources. Set a reminder in month five
-  and monitor credits. The plan ends after six months or when credits run out,
-  whichever comes first. Upgrade before expiry to keep hosting. Unused introductory
-  credits expire 12 months after account creation.
+  new customers get $100 on [either plan](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html)
+  and can earn up to $100 more. Two deadlines run from signup.
+  The **Free plan** ends after six months or when credits run out, whichever
+  happens first. AWS suspends access at expiry even with credits left.
+  Upgrade before expiry for uninterrupted hosting. **Introductory credits**
+  carry over on upgrade and expire 12 months after signup. Choose Free for a
+  supported trial and set a month-five reminder, or Paid from day one for
+  uninterrupted hosting if comfortable with billing beyond eligible credits.
 - **Existing or former AWS customer.** Do not assume eligibility for introductory
   credits. Check Billing for actual allowances. The [paid plan](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html)
   can incur charges beyond allowances, including services credits do not cover.
@@ -137,7 +154,17 @@ minutes of sync per day at 2 GiB. These are test assumptions, not a usage foreca
 | Optional SnapStart | One active 512 MiB version, 30 days at $0.0000015046/GB-s | +$1.95 |
 | Optional restores | 100 restores at $0.0001397998/GB | +$0.007 |
 
-The model uses 29,300 GB-seconds per month. [Lambda's monthly free tier](https://aws.amazon.com/lambda/pricing/)
+**Where the 29,300 GB-seconds come from.** Multiply configured memory by
+billed duration for each function. These are example inputs.
+
+- API — 1,000 requests × 1 second × 0.5 GB = 500 GB-s.
+- Worker — 30 days × 8 minutes × 60 seconds × 2 GB = 28,800 GB-s.
+- Total — 500 + 28,800 = 29,300 GB-s. At two minutes per day the total
+  would be 7,700 GB-s. With scheduled sync off, only manual jobs run.
+
+Use historical job times as a proxy until we have billed durations. CPU speed,
+Graph latency, retries and startup time can change the estimate.
+[Lambda's monthly free tier](https://aws.amazon.com/lambda/pricing/)
 includes 400,000 GB-seconds and one million requests. If available on this account,
 that covers the modeled Lambda requests and compute. Check other workloads and
 budget separately for SnapStart, API Gateway and other services.
@@ -218,7 +245,10 @@ migrations and dump/restore.
 
 Reuse [job leases, retries and reaping](../backend/app/repositories/sync_job_repository.py).
 Replace the perpetual [poll loop](../backend/sync/worker.py) with a bounded drain.
-Keep worker reserved concurrency at one. Persist per-connection Graph budgets and
+Check [regional concurrency quotas](https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html)
+before setting reserved concurrency to one. Use a database lease with a fencing
+token to prevent concurrent drains. Per-job leases alone allow different jobs
+to run at once. Persist per-connection Graph budgets and
 retry deadlines across cold starts. Include live notebook listing in that budget.
 
 1. Claim a job with a lease generation. Require the same generation for all
@@ -230,9 +260,10 @@ retry deadlines across cold starts. Include live notebook listing in that budget
    schedule a continuation. A planned yield must not consume a failure attempt.
    Use [one-time schedules](https://docs.aws.amazon.com/lambda/latest/dg/with-eventbridge-scheduler.html)
    for deferred retries with automatic cleanup. Avoid recursive Lambda invocation.
-4. Reap expired leases on entry. A missed wake-up after a commit is recoverable
-   on the next daily sweep or manual drain. Alert on failed delivery and provide
-   an operator-triggered drain. Decide whether up to a day of delay is acceptable.
+4. Reap expired leases on entry. With daily discovery disabled, a missed
+   dispatch can remain pending indefinitely. Record pending dispatches in the
+   job transaction, surface delivery failures and provide an idempotent manual
+   drain. Test recovery after a crash between commit and dispatch.
 
 Test duplicate events, interruption before and after commit, rate limits, an
 expired cursor, a long PDF and a failed wake-up. Verify no duplicate pages,
