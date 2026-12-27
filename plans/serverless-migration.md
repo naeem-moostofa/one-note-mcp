@@ -1,19 +1,111 @@
-# Moving OneNote MCP off always-on infrastructure
+# OneNote MCP offline migration
 
-**Draft for review · 2026-12-27.** Start with a stateless MCP transport. Keep Railway
-serving production until a staging deployment passes the tests below. This first
-change creates no cloud resources and moves no user data.
+**Draft for review · 2026-12-27.** Downtime is acceptable. The first milestone
+is a verified copy of the notes that we can search without running OCR again.
+We can retire Railway and pause there indefinitely before building the replacement.
+This document describes proposed work. No data has moved and no services have stopped.
 
-## Decision
+## Who does what
 
-Use Terraform to deploy two Python 3.12 Lambda functions and keep PostgreSQL on
-Neon. Start with SnapStart off. Enable it for the API only if measured cold starts
-justify the cache charge. Leave the frontend hosting and retrieval behavior alone.
+| Order | Codex can handle | Naeem handles |
+| --- | --- | --- |
+| 1. Prepare | Measure the database, check Neon limits, inventory secrets by name and prepare backup tools. | Choose a private backup location and retain access to its encryption key. Create or sign in to Neon Free and choose a region. |
+| 2. Take offline | Stop the cron and API, drain the worker, back up Postgres and verify the restore in Neon. | Give the go-ahead to take the app offline and transfer private data. Complete sign-in prompts if needed. |
+| 3. Retire Railway | Present verification results, check for other projects on the plan and retire the approved resources. Verify billing status afterward. | Review the evidence and approve retiring the database and cancelling Hobby. Complete any account-owner confirmation. |
+| 4. Pause | Prepare Terraform, packaging, worker changes and local tests without AWS credentials. | Nothing until ready to host again. Student verification is optional. |
+| 5. Deploy | Install the CLI and Terraform, prepare the plan, configure alerts, deploy after approval and benchmark. | Create or sign in to AWS, handle billing and MFA, authorize limited deployment access and review expected spend. |
+| 6. Resume | Verify connectors, run one incremental sync and check OCR usage before enabling the schedule. | Reconnect Microsoft or MCP clients if prompted and decide when nightly sync should resume. |
 
-The starting point is a Railway projection of $5.77/month, almost all memory.
-The largest possible saving is about $69/year at that rate. Keep the migration
-small. Stop after the staging experiment if latency, quotas or operational costs
-make the trade unattractive.
+Keep passwords, encryption keys, payment cards and verification codes out of chat,
+Git, Terraform state and logs. Use local sign-in and secure credential storage.
+
+## First milestone — preserve the data and end Railway billing
+
+1. **Preflight while the app still works.** Measure database and index size, confirm
+   Neon Free has headroom, compare PostgreSQL versions and check
+   [pg_trgm](https://neon.com/docs/extensions/pg_trgm). Record the deployed commit,
+   Alembic revision, service settings and callback URLs. Securely preserve
+   `TOKEN_ENCRYPTION_KEY`, application secrets and provider configuration outside
+   Railway. Store recovery keys separately from the encrypted archive.
+2. **Freeze once.** Disable cron and new API traffic, let in-flight jobs finish,
+   then stop the worker. Disable automatic redeploys. Keep Railway Postgres
+   available until verification passes. Record pending jobs and confirm there
+   are no active writers, including authentication updates.
+3. **Back up all tables.** Use a version-compatible `pg_dump -Fc` through a direct
+   TLS connection. Encrypt the archive locally, verify its checksum and test
+   decryption. Keep a second encrypted copy in independent storage. Protect
+   temporary files and keep credentials out of shell history. PostgreSQL's
+   custom format alone does not encrypt the data.
+4. **Restore once.** Use [Neon's dump and restore procedure](https://neon.com/docs/import/migrate-from-postgres)
+   with `pg_restore --exit-on-error --no-owner --no-acl` into an empty private
+   database over its direct endpoint. Keep all schedulers, workers, Graph and
+   Vision calls disabled. Run the checks below against the frozen source and target.
+5. **Retire Railway only after the checks pass.** If anything differs, preserve
+   the source, fix the problem and restore into a fresh target. Once approved,
+   retire the services and volume, cancel the [Railway Hobby subscription](https://docs.railway.com/pricing/plans)
+   and verify the effective end date and final charges. Stopping compute alone
+   leaves the subscription fee. No AWS deployment is required to reach this point.
+
+### Evidence required before retiring the source
+
+- [ ] Record matching schema revisions, table counts, sequence positions, notebook
+  ownership, sync settings, MCP scopes, pending jobs and valid search indexes.
+- [ ] Compare every page by stable ID and a digest of `pages.content`, distinguishing
+  null from empty. This field holds the extracted text, including OCR and PDF text.
+  Compare nonempty counts and totals per notebook. Report mismatches without logging notes.
+- [ ] Compare [page status and notebook sync timestamps](../backend/app/services/sync_service.py).
+  Test the unchanged-page path with a fixture. The current code reprocesses failed
+  pages, pages newer than the last sync, or pages with no notebook sync timestamp.
+  A forced sync would bypass this protection.
+- [ ] Run representative full-text and trigram queries directly against both copies.
+  Check that handwritten and PDF examples return the expected page IDs and text.
+- [ ] Confirm encrypted Microsoft token caches decrypt with the saved key without
+  printing values or refreshing credentials. Expired credentials may still need
+  reauthorization. Confirm the archive can be restored using only the saved materials.
+
+**Safe pause point.** Keep Neon Free and the encrypted backups. Leave sync off.
+Target $0/month while dormant within free limits, excluding any backup storage.
+Recheck quotas and backup readability before resuming. After Railway retirement,
+recover from Neon or restore the archive into fresh Postgres. Take a new backup
+before schema changes and refresh backups after writes resume.
+
+## AWS account logistics for a Waterloo student
+
+**Wait until the deployment is ready to test.** No AWS account is needed for the
+backup, Neon restore or local development. Check for an existing AWS account first.
+A student login or AWS Builder ID is separate from a hosting account.
+
+- **Optional student benefit.** I could not verify a Waterloo-wide AWS hosting
+  grant for personal projects. [AWS Student Rewards](https://builder.aws.com/content/3I1qkUtKhwU6K1VaGkfYRwtbz3o/introducing-student-rewards-on-aws-builder-center)
+  is available to eligible students aged 18+ subject to verification. Sign in to
+  Builder Center, select University of Waterloo in SheerID if listed, verify
+  enrollment and complete the profile. AWS lists $10 at seven badges and another
+  $20 at fourteen. Check redemption terms before counting either credit.
+  [AWS Educate](https://aws.amazon.com/education/awseducate/) provides practice labs.
+- **New AWS customer.** Follow [AWS signup](https://docs.aws.amazon.com/accounts/latest/reference/getting-started.html)
+  with a personal email you will retain after graduation. Complete the contact,
+  payment method and phone checks, select Basic support and enable root MFA.
+  Under the [Free Tier terms](https://aws.amazon.com/free/free-tier-faqs/), eligible
+  new customers get $100 initially and can earn up to $100 more. Start on the
+  Free plan if it supports the proposed resources. Set a reminder in month five
+  and monitor credits. The plan ends after six months or when credits run out,
+  whichever comes first. Upgrade before expiry to keep hosting. Unused introductory
+  credits expire 12 months after account creation.
+- **Existing or former AWS customer.** Do not assume eligibility for introductory
+  credits. Check Billing for actual allowances. The [paid plan](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html)
+  can incur charges beyond allowances, including services credits do not cover.
+- **Access and spending.** Naeem signs in with a non-root deployment identity via
+  [AWS CLI temporary credentials](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sign-in.html).
+  Codex verifies the account and region, checks Terraform access and sets monthly
+  spend alerts at $1 and $3 before deploying workloads. [Budget alerts](https://docs.aws.amazon.com/cost-management/latest/userguide/bcm-lite-view-budget.html)
+  can lag and do not cap spending. Limit concurrency and log retention as well.
+
+## Architecture when the app resumes
+
+Use one environment, two Python 3.12 Lambda functions and Neon PostgreSQL.
+Start with SnapStart off and manual sync only. Leave the frontend hosting and
+retrieval behavior alone. The previous Railway estimate was $5.77/month, so
+the maximum annual saving is about $69 at that rate.
 
 ```text
 MCP clients / web UI -> API Gateway HTTP API -> API Lambda -> Neon Postgres
@@ -28,9 +120,9 @@ EventBridge Scheduler -> daily discovery -> worker Lambda -------+
 The API sends an asynchronous wake-up to the worker after committing a manual job.
 The daily schedule targets the same worker with a discovery event. The worker
 drains due jobs on either trigger. Postgres owns job state. Events carry identifiers
-and intent only. Keep the daily schedule disabled in staging.
+and intent only. Create the daily schedule disabled by default.
 
-## Budget and latency experiment
+## Active-use budget and latency experiment
 
 Illustrative US pricing for 30 days in USD. Reprice in the selected region before
 applying. Model 1,000 HTTP requests at 512 MiB for one second each and eight
@@ -45,15 +137,21 @@ minutes of sync per day at 2 GiB. These are test assumptions, not a usage foreca
 | Optional SnapStart | One active 512 MiB version, 30 days at $0.0000015046/GB-s | +$1.95 |
 | Optional restores | 100 restores at $0.0001397998/GB | +$0.007 |
 
-Core compute and request estimate before AWS free allowances is about $0.50,
-or $2.45 with SnapStart. Excludes logs, artifacts, state, scheduler, DNS, secrets,
-data transfer, retries, bulk imports and existing OCR charges. Budget for the
-overlap with Railway. Monitor Neon usage since a quota suspension would also
-prevent authentication. Avoid a NAT gateway, provisioned concurrency, frequent
+The model uses 29,300 GB-seconds per month. [Lambda's monthly free tier](https://aws.amazon.com/lambda/pricing/)
+includes 400,000 GB-seconds and one million requests. If available on this account,
+that covers the modeled Lambda requests and compute. Check other workloads and
+budget separately for SnapStart, API Gateway and other services.
+
+Before free allowances, core compute and requests cost about $0.50, or $2.45
+with SnapStart. This excludes logs, artifacts, state, scheduler, DNS, secrets,
+data transfer, retries, bulk imports and existing OCR charges. Monitor Neon
+usage since a quota suspension would also prevent authentication.
+Avoid a NAT gateway, provisioned concurrency, frequent
 database polling and scheduled keep-warm requests. Retire unused SnapStart versions.
 
-Benchmark identical builds with and without SnapStart using the same region and
-memory. Record end-to-end initialize, list, search and expand latency, errors,
+Benchmark without SnapStart first. If Lambda initialization dominates cold latency,
+compare identical builds with and without SnapStart in the same region at equal memory.
+Record end-to-end initialize, list, search and expand latency, errors,
 Lambda init/restore duration, database connection time and billed duration.
 Collect at least 30 samples per configuration, separating warm requests, cold
 Lambda with warm DB, and both cold. Confirm actual cold starts from logs.
@@ -65,9 +163,9 @@ See [Lambda pricing](https://aws.amazon.com/lambda/pricing/),
 [API Gateway pricing](https://aws.amazon.com/api-gateway/pricing/),
 [Neon plans](https://neon.com/pricing).
 
-## Delivery sequence
+## Implementation after the backup
 
-### 1. Verify the transport on Railway-compatible code
+### 1. Verify the stateless transport
 
 FastMCP 3.2.4 normally ties a session ID to an in-process HTTP transport.
 Set `stateless_http=True` to accept independent requests and `json_response=True`
@@ -82,11 +180,11 @@ OAuth connector and a bearer client, including reconnect, unauthorized access,
 walkthrough, list, search and expansion. Check that clients tolerate an unavailable
 standalone GET stream. Revert the two flags if a required client breaks.
 
-### 2. Build a staging API with Terraform
+### 2. Build the API with Terraform
 
 - Put configuration under `infra/`. Pin Terraform and the AWS provider, commit the
-  provider lockfile and use separate encrypted, access-controlled, locked state
-  per environment. Require a reviewed plan before apply.
+  provider lockfile and use encrypted, access-controlled state with locking.
+  Use a local deploy script and review the plan before applying.
 - Manage API Gateway HTTP API with a default proxy route, Lambda permissions, API
   and worker functions, published versions and aliases, least-privilege roles,
   Scheduler, failed-event destinations, log retention and billing/error alarms.
@@ -106,19 +204,7 @@ standalone GET stream. Revert the two flags if a required client breaks.
   cookies, CORS, WorkOS audience, Microsoft callbacks and frontend API origin.
   Plan for existing connectors to reconnect if the public host changes.
 
-### 3. Rehearse the Postgres move
-
-Use synthetic data first. For an approved private copy, check database size,
-Postgres versions and [pg_trgm](https://neon.com/docs/extensions/pg_trgm) availability.
-Use a [custom-format dump and restore](https://neon.com/docs/import/migrate-from-postgres)
-over TLS with direct endpoints into an empty database. Exclude source ownership
-and ACLs. Keep credentials out of command history and protect any temporary dump.
-Disable Graph, OCR, outbound sync and user traffic on the copy.
-
-Compare Alembic revision, table counts, sequences, GIN indexes, full-text and
-trigram rankings, notebook scopes and encrypted token readability. Preserve
-`TOKEN_ENCRYPTION_KEY` for cutover. A copied queue must never run alongside the
-Railway worker.
+### 3. Connect the API to the restored Neon database
 
 Add TLS and safe URL construction to [database configuration](../backend/app/core/config.py).
 Test the [pooled endpoint](https://neon.com/docs/connect/connection-pooling)
@@ -152,14 +238,16 @@ Test duplicate events, interruption before and after commit, rate limits, an
 expired cursor, a long PDF and a failed wake-up. Verify no duplicate pages,
 cross-user reads, premature deletion or unbounded retry loops.
 
-### 5. Cut over with a single writer
+### 5. Resume on demand
 
-Pause Railway producers, drain active jobs, block writes including auth touches,
-take a final backup and restore into a fresh target. Repeat validation. Switch
-the API and connector configuration, check login and retrieval, then enable only
-the AWS scheduler and worker. Retain Railway paused through a short rollback window.
+Test login, search and expansion before starting the worker. Inspect pending jobs
+and retry flags from the restored queue. Preview the pages eligible for processing
+before allowing any Vision calls. Run a normal incremental sync on one notebook
+with known unchanged content. Do not force a full refresh. If unchanged successful
+pages trigger OCR, stop and investigate timestamps, IDs and status before continuing.
+Pages edited during downtime and previous failures may legitimately need OCR.
 
-Before new writes, rollback means restoring routing and restarting Railway.
-After new writes, freeze AWS first and reconcile or restore the newer data back
-to Railway before resuming. Never switch to a stale copy. Decommission Railway
-only after a successful daily sync, manual sync, restore rehearsal and cost review.
+Verify the results, worker retries and actual spend. Enable daily discovery only
+when requested. If problems arise, disable triggers, stop writes, preserve the
+current database and revert the Lambda alias. Restore a backup into a separate
+database for recovery if needed. Do not overwrite newer notes with the initial dump.
