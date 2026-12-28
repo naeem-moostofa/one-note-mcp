@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     SYNC_GRAPH_CONCURRENCY: PositiveInt = 5
     # OneNote allows 120/min and 400/hour per app and user. Keep headroom because
     # image downloads have returned 429s below the published minute limit.
-    SYNC_GRAPH_RATE_PER_MINUTE: PositiveInt = 90
+    SYNC_GRAPH_RATE_PER_MINUTE: PositiveInt = 100
     SYNC_GRAPH_RATE_PER_HOUR: PositiveInt = 400
     SYNC_VISION_CONCURRENCY: int = 10
 

@@ -286,7 +286,7 @@ no Graph quota. No Redis service or periodic cleanup job is required.
 - The [Graph client](../backend/app/clients/graph_client.py) asks for a slot
   before every HTTP attempt, including retries and subsequent pages.
 - The [limiter](../backend/app/services/graph_rate_limiter.py) checks rolling
-  limits of 90 starts per minute and 400 per hour. The
+  limits of 100 starts per minute and 400 per hour. The
   [repository](../backend/app/repositories/graph_budget_repository.py) locks
   the row, reads the database clock and saves the updated timestamps in one
   short transaction. The lock is released before HTTP. Failed attempts still
@@ -297,6 +297,12 @@ no Graph quota. No Redis service or periodic cleanup job is required.
   The worker keeps committed progress and reschedules without sleeping.
 - Local development and read-only probes use the same rolling limits in memory.
   They wait in-process and cannot coordinate across separate processes.
+
+In a live predeployment check, the shared limiter used a temporary local
+Postgres table and up to five concurrent OneNote reads. It started 100 requests
+in 40.11 seconds, including 73 image downloads. There were 99 HTTP 200 responses,
+one read timeout and no observed 429s. This was a single burst. Monitor timeouts
+and throttling during the first deployed sync before tuning further.
 
 ### Worker recovery
 

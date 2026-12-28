@@ -167,7 +167,7 @@ async def check():
 async def check_graph_limits():
     import httpx
     from app.clients.graph_client import GraphClient
-    from app.core.config import settings
+    from app.core.config import Settings, settings
     from app.core.database import AsyncSessionLocal
     from app.core.exceptions import GraphDeferred
     from app.models import GraphBudget, MicrosoftConnection, User
@@ -189,6 +189,22 @@ async def check_graph_limits():
 
     now = datetime.now(UTC)
     minute, hour = timedelta(minutes=1), timedelta(hours=1)
+    # Pin the shipped defaults even when the developer has local overrides.
+    per_minute = Settings.model_fields["SYNC_GRAPH_RATE_PER_MINUTE"].default
+    per_hour = Settings.model_fields["SYNC_GRAPH_RATE_PER_HOUR"].default
+    assert (per_minute, per_hour) == (100, 400)
+    with patch.multiple(settings, SYNC_GRAPH_RATE_PER_MINUTE=per_minute, SYNC_GRAPH_RATE_PER_HOUR=per_hour):
+        state = GraphBudgetState()
+        for i in range(4):
+            batch = now + i * minute
+            for _ in range(100):
+                assert _reserve(state, batch) is None
+            deadline = batch + minute if i < 3 else now + hour
+            assert _reserve(state, batch) == deadline
+            assert _reserve(state, deadline - timedelta(microseconds=1)) == deadline
+        assert _reserve(state, now + hour) is None
+        assert len(state.starts) == 301
+
     with patch.multiple(settings, SYNC_GRAPH_RATE_PER_MINUTE=1, SYNC_GRAPH_RATE_PER_HOUR=2):
         # The hour wins when both windows are full. Exact boundaries are reusable.
         state = GraphBudgetState(starts=[now - 2 * minute, now])
@@ -253,6 +269,24 @@ async def check_graph_limits():
     async with AsyncSessionLocal() as db:
         assert len((await db.get(GraphBudget, 1)).starts) == 2
         assert len((await db.get(GraphBudget, 2)).starts) == 1
+
+    # Race for the last slot at the actual default. Only the winner may send HTTP.
+    async with AsyncSessionLocal.begin() as db:
+        row = await db.get(GraphBudget, 2)
+        row.starts = [await db.scalar(select(func.clock_timestamp()))] * 99
+    images = Mock(return_value=httpx.Response(200, content=b"image"))
+    with patch.multiple(settings, SYNC_GRAPH_RATE_PER_MINUTE=per_minute, SYNC_GRAPH_RATE_PER_HOUR=per_hour):
+        async with GraphClient(limiter=SharedGraphRateLimiter(), transport=httpx.MockTransport(images)) as graph:
+            attempts = await asyncio.gather(
+                *(graph.get_page_image("test", f"https://example.test/{i}/$value", connection_key=2)
+                  for i in range(5)),
+                return_exceptions=True,
+            )
+    images.assert_called_once()
+    assert attempts.count(b"image") == 1
+    assert sum(isinstance(result, GraphDeferred) for result in attempts) == 4
+    async with AsyncSessionLocal() as db:
+        assert len((await db.get(GraphBudget, 2)).starts) == 100
 
     # A rejected reservation must not fall back to another endpoint or send unmetered HTTP.
     respond.reset_mock()
