@@ -1,5 +1,10 @@
 #requires -Version 7.3
 # Run from a clean PowerShell session. Never applies changes.
+param(
+    [Parameter(Mandatory)]
+    [ValidateSet('bootstrap', 'api', 'manual', 'scheduled')]
+    [string]$Stage
+)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 foreach ($name in 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
@@ -22,7 +27,7 @@ try {
     $env:AWS_PROFILE = $profileName
     $allowed = '-backend-config=allowed_account_ids=["' + $account + '"]'
     terraform "-chdir=$PSScriptRoot" init -input=false -lockfile=readonly "-backend-config=bucket=$bucket" $allowed
-    terraform "-chdir=$PSScriptRoot" plan -input=false -lock-timeout=30s "-var=aws_account_id=$account"
+    terraform "-chdir=$PSScriptRoot" plan -input=false -lock-timeout=30s "-var=aws_account_id=$account" "-var=stage=$Stage"
 } finally {
     $env:AWS_PROFILE = $oldProfile
 }

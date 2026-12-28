@@ -109,6 +109,7 @@ class SyncJobRepository:
             .values(
                 status=SyncJobStatus.RUNNING,
                 attempts=SyncJob.attempts + 1,
+                generation=SyncJob.generation + 1,
                 started_at=func.now(),
                 lease_expires_at=func.now() + timedelta(seconds=lease_seconds),
             )

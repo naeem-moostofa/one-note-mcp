@@ -5,7 +5,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from sqlalchemy import pool
-from sqlalchemy.ext.asyncio import async_engine_from_config
+from sqlalchemy.ext.asyncio import create_async_engine
 from alembic import context
 
 load_dotenv(Path(__file__).parent.parent / ".env")
@@ -15,7 +15,9 @@ from app.core.config import settings
 from app.models import Base
 
 config = context.config
-config.set_main_option("sqlalchemy.url", settings.database_url)
+if settings.POSTGRES_POOLED or "-pooler." in settings.POSTGRES_HOST:
+    raise RuntimeError("Alembic needs a direct Postgres endpoint")
+
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
@@ -24,7 +26,7 @@ target_metadata = Base.metadata
 
 
 def run_migrations_offline() -> None:
-    url = config.get_main_option("sqlalchemy.url")
+    url = settings.database_url
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -42,9 +44,9 @@ def do_run_migrations(connection) -> None:
 
 
 async def run_migrations_online() -> None:
-    connectable = async_engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
+    connectable = create_async_engine(
+        settings.database_url,
+        connect_args=settings.postgres_connect_args(),
         poolclass=pool.NullPool,
     )
     async with connectable.connect() as connection:

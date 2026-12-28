@@ -161,6 +161,7 @@ class Page(Base):
     onenote_id = Column(String, nullable=False)
     title = Column(SanitizedText, nullable=True)
     content = Column(SanitizedText, nullable=True)
+    source_modified_at = Column(DateTime(timezone=True), nullable=True)
     search_vector = Column(TSVECTOR, Computed("to_tsvector('english', coalesce(content, ''))", persisted=True))
     sync_status = Column(
         SAEnum(PageSyncStatus, name="page_sync_status"),
@@ -184,6 +185,22 @@ class Page(Base):
 # ON CONFLICT inference. Kept textually identical so Postgres matches the arbiter index exactly.
 SYNC_JOB_ACTIVE_NOTEBOOK_WHERE = "status IN ('PENDING', 'RUNNING') AND notebook_id IS NOT NULL"
 SYNC_JOB_ACTIVE_DISCOVERY_WHERE = "status IN ('PENDING', 'RUNNING') AND notebook_id IS NULL"
+
+
+class SyncOCRCache(Base):
+    __tablename__ = "sync_ocr_cache"
+
+    job_id = Column(Integer, ForeignKey("sync_jobs.id", ondelete="CASCADE"), primary_key=True)
+    digest = Column(String(64), primary_key=True)
+    result = Column(SanitizedText, nullable=False)
+
+
+class GraphBudget(Base):
+    __tablename__ = "graph_budgets"
+
+    connection_id = Column(Integer, ForeignKey("microsoft_connections.id", ondelete="CASCADE"), primary_key=True)
+    starts = Column(ARRAY(DateTime(timezone=True)), nullable=False, server_default=text("'{}'"))
+    retry_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class SyncJob(Base):
@@ -210,6 +227,9 @@ class SyncJob(Base):
     )
     source = Column(SAEnum(SyncJobSource, name="sync_job_source"), nullable=False)
     priority = Column(Integer, nullable=False, server_default=text("0"))  # higher first; manual > auto
+    completed_sections = Column(ARRAY(Integer), nullable=False, server_default=text("'{}'"))
+    latest_modified = Column(DateTime(timezone=True))
+    generation = Column(Integer, nullable=False, server_default=text("0"))
     attempts = Column(Integer, nullable=False, server_default=text("0"))
     max_attempts = Column(Integer, nullable=False, server_default=text("5"))
     next_run_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

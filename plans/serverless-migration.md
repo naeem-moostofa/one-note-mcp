@@ -5,15 +5,25 @@ including the existing OCR data. A local encrypted backup was retained and the
 Railway Hobby subscription was cancelled. Keep account details, backup manifests
 and measurements from the live database outside this public repository.
 
-The [Terraform account check](../infra/README.md) passed against the live
-Ohio S3 backend with the restricted deployment user. The plan reported zero
-changes. The bucket has versioning, SSE-S3 encryption and all four public access
-blocks enabled. IAM, the bucket and the budget are managed outside this plan.
+**Ready for review, no application deployment.** The [runbook](../infra/README.md)
+covers the staged plans, configuration and recovery. The restricted CLI identity
+can plan against the private, versioned and encrypted S3 state bucket in Ohio.
+The API-only plan proposed 14 additions. The full manual-sync plan proposed
+28 additions from the same empty state. Neither proposed changes or deletions.
+The login, state bucket and budget are managed outside this stack.
 
-Next, build and test the Lambda API package locally. Before granting deployment
-permissions, enroll MFA for the deployment user and check the budget recipient
-status. Review the API plan and expected costs before applying it. Leave the
-worker and schedules disabled during the first API test.
+| Check | Evidence |
+| --- | --- |
+| Linux ARM64 packages | Both Python 3.12 ZIPs ran locally. Synthetic HTTP API v2 calls exercised auth, MCP, CORS, redirects and OAuth metadata. Worker smoke covered native PDF rendering and a paused drain. |
+| Neon | Read-only pooled TLS connections, prepared statements and transaction-local timeouts passed. No live migration was run. |
+| Schema and retained data | Rehearsed upgrade, downgrade and upgrade against a temporary PostgreSQL 18 restore. Existing data digests matched, and search and expansion worked across sessions. |
+| Worker | Disposable Postgres tests covered stale ownership, duplicate delivery, missed dispatch, throttle recovery, page resume, OCR reuse and incomplete listings. Graph and Vision were simulated. |
+
+**Next release gates.** Enroll MFA for the deployment user, verify the billing
+email recipient and review scoped provisioning permissions. Approve the API-only
+release before changing the live schema, creating SSM parameters or applying any
+plan. Leave sync disabled until real OAuth, MCP, latency and cost checks pass.
+The new API can still refresh notebook names from Graph during live listing.
 
 ## Who does what
 
@@ -218,6 +228,9 @@ standalone GET stream. Revert the two flags if a required client breaks.
 
 ### 2. Build the API with Terraform
 
+Implemented in [infra](../infra/) and [the build script](../backend/scripts/build_lambda.py).
+These are the design and verification criteria. Use the runbook for the current commands.
+
 - Put configuration under `infra/`. Pin Terraform and the AWS provider, commit the
   provider lockfile and use encrypted, access-controlled state with locking.
   Use a local deploy script and review the plan before applying.
@@ -242,15 +255,20 @@ standalone GET stream. Revert the two flags if a required client breaks.
 
 ### 3. Connect the API to the restored Neon database
 
-Add TLS and safe URL construction to [database configuration](../backend/app/core/config.py).
-Test the [pooled endpoint](https://neon.com/docs/connect/connection-pooling)
-with SQLAlchemy/asyncpg, including prepared statements and reconnect after sleep.
-The [engine](../backend/app/core/database.py) currently passes two session timeouts
-at startup. Use transaction-local settings if the pooler rejects them. Start
-with bounded concurrency and no client-side pool. Retain a direct endpoint for
-migrations and dump/restore.
+The [database configuration](../backend/app/core/config.py) uses an SQLAlchemy
+URL object and verifies hostnames with a bundled CA list. Lambda uses the
+[pooled endpoint](https://neon.com/docs/connect/connection-pooling) with
+asyncpg, NullPool and transaction-local timeouts. Alembic rejects pooled hosts.
+Use the direct endpoint for migration and dump/restore. Measure wake latency
+on the deployed path with the database asleep.
 
 ### 4. Run bounded sync jobs
+
+The [Lambda drain](../backend/sync/drain.py) checkpoints section IDs, completed
+page versions and successful per-image OCR results. It restarts listing the
+current section on resume rather than retaining an expiring Graph cursor.
+The pending job itself records dispatch intent. The operating limits and
+remaining delivery risks are in the [worker runbook](../infra/README.md#worker-operations).
 
 Reuse [job leases, retries and reaping](../backend/app/repositories/sync_job_repository.py).
 Replace the perpetual [poll loop](../backend/sync/worker.py) with a bounded drain.

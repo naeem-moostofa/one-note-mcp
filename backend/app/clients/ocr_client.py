@@ -35,6 +35,8 @@ class OCRClient:
 
     def run_ocr(self, image_bytes: bytes) -> str:
         """Run DOCUMENT_TEXT_DETECTION on a composite page image (slides + ink overlay)."""
+        if not settings.GOOGLE_CLOUD_VISION_API_KEY:
+            raise RuntimeError("Vision is not configured")
         payload = {
             "requests": [
                 {

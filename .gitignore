@@ -5,6 +5,7 @@ __pycache__*
 
 # Terraform local state, variable values and saved plans
 .terraform/
+infra/dist/
 *.tfstate
 *.tfstate.*
 *.tfvars

@@ -22,6 +22,7 @@ class MSALClient:
             client_credential=settings.MICROSOFT_CLIENT_SECRET,
             authority=settings.MICROSOFT_AUTHORITY,
             token_cache=cache,
+            timeout=8 if settings.LAMBDA_COMPONENT else None,
         )
         return app, cache
 

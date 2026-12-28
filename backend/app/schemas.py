@@ -82,6 +82,7 @@ class PageResponse(BaseModel):
     title: Optional[str] = None
     content: Optional[str] = None
     sync_status: PageSyncStatus
+    source_modified_at: datetime | None = None
 
 
 class PageSearchResponse(BaseModel):
@@ -282,6 +283,7 @@ class NotebookUpdate(BaseModel):
 
 
 class PageUpdate(BaseModel):
+    source_modified_at: datetime | None = None
     title: Optional[str] = None
     content: Optional[str] = None
     sync_status: Optional[PageSyncStatus] = None
@@ -488,6 +490,7 @@ class SectionPages(BaseModel):
 
 
 class PageContentSyncCandidate(BaseModel):
+    source_modified_at: datetime | None = None
     section_name: str
     page: PageResponse
 
@@ -520,6 +523,7 @@ class SyncJobResponse(BaseModel):
     status: SyncJobStatus
     source: SyncJobSource
     priority: int
+    generation: int = 0
     attempts: int
     max_attempts: int
     next_run_at: datetime

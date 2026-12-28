@@ -12,9 +12,9 @@ from typing import TypeAlias, TypeVar
 import httpx
 from bs4 import BeautifulSoup, Tag
 from fastapi import Request
-from PIL import Image, ImageDraw
 from tenacity import RetryCallState, retry, retry_if_exception, stop_after_attempt, wait_random_exponential
 
+from app.clients.graph_budget import GraphDeferred, reserve
 from app.core.config import settings
 from app.core.exceptions import GraphAPIError
 from app.schemas import GraphList, GraphNotebook, GraphPage, GraphPageContent, GraphPageElement, GraphSection
@@ -264,6 +264,8 @@ _budget_registry = _GraphBudgetRegistry(
 
 
 def _is_retryable(error: BaseException) -> bool:
+    if settings.LAMBDA_COMPONENT == "api":
+        return False  # keep retries out of the HTTP API deadline
     if isinstance(error, httpx.HTTPStatusError):
         return error.response.status_code in _RETRYABLE_STATUS_CODES
     # Transport-level failures (timeouts, connection/read/protocol errors) are transient under
@@ -473,6 +475,8 @@ def composite_page(
     (under Vision's 75 MP per-image cap, above which it silently downscales). One
     Vision call per page — no tiling.
     """
+    from PIL import Image, ImageDraw
+
     image_elements = [element for element in elements if element.kind == "image" and element.image_url]
 
     if not image_elements and not ink_strokes:
@@ -554,7 +558,7 @@ class GraphClient:
         # so the per-connection cap is binding for today's serial worker. Tests inject a
         # transport (e.g. httpx.MockTransport) to avoid real network calls.
         self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout),
+            timeout=httpx.Timeout(8 if settings.LAMBDA_COMPONENT == "api" else timeout),
             limits=httpx.Limits(
                 max_connections=settings.SYNC_GRAPH_CONCURRENCY * 2,
                 max_keepalive_connections=settings.SYNC_GRAPH_CONCURRENCY,
@@ -590,16 +594,23 @@ class GraphClient:
         # holding one of the 5 the whole time.
         budget = await _budget_registry.get(connection_key)
         try:
-            await budget.limiter.acquire()
+            if not settings.LAMBDA_COMPONENT:
+                await budget.limiter.acquire()
             async with budget.semaphore:
                 # Re-check the cooldown after taking a concurrency slot: a sibling request may have
                 # 429'd and armed the pause while we waited here, and acquire() only gates on entry.
-                await budget.limiter.wait_out_cooldown()
+                if settings.LAMBDA_COMPONENT:
+                    await reserve(connection_key)
+                else:
+                    await budget.limiter.wait_out_cooldown()
                 response = await self._client.get(url, headers=self._headers(access_token))
             # A throttle/overload response pauses this connection's budget before raising so
             # tenacity retries and sibling requests for the same account observe the cooldown.
             if response.status_code in _THROTTLE_STATUS_CODES:
-                await budget.limiter.register_throttle(_parse_retry_after(response))
+                if settings.LAMBDA_COMPONENT:
+                    await reserve(connection_key, cooldown=_parse_retry_after(response) or 60)
+                else:
+                    await budget.limiter.register_throttle(_parse_retry_after(response))
             response.raise_for_status()
             return response
         finally:
@@ -636,7 +647,10 @@ class GraphClient:
             if len(page) < _GRAPH_LIST_PAGE_SIZE:
                 break
             skip += _GRAPH_LIST_PAGE_SIZE
-        complete = expected_count is not None and len(items) >= expected_count
+        complete = (
+            expected_count is not None and len(items) == expected_count
+            and len(items) == len({item.id for item in items})
+        )
         return GraphList(items=items, complete=complete)
 
     async def _get_content_with_inkml(
@@ -745,6 +759,8 @@ class GraphClient:
                 page_id,
                 connection_key=connection_key,
             )
+        except GraphDeferred:
+            raise
         except Exception as error:
             logger.warning(
                 "Beta content fetch failed for page %s (%s) — falling back to v1.0 /content without ink",

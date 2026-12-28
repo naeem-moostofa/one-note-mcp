@@ -8,6 +8,7 @@ mock_provider "aws" {
 }
 
 variables {
+  stage          = "bootstrap"
   aws_account_id = "123456789012"
 }
 

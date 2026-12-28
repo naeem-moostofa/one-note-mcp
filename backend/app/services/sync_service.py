@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,9 +35,24 @@ from app.schemas import (
 )
 
 if TYPE_CHECKING:
-    from app.clients.ocr_client import OCRClient
+    class OCRClient(Protocol):
+        async def run_ocr_async(self, image_bytes: bytes) -> str: ...
+
+    class SectionCheckpoint(Protocol):
+        done: set[int]
+        latest: datetime | None
+
+        async def finish_section(self, section_id: int, modified: datetime | None) -> None: ...
+
 
 logger = logging.getLogger(__name__)
+
+
+def _source_changed(page: PageResponse, modified: datetime, last_sync: datetime | None) -> bool:
+    # A restored page has no per-page checkpoint until its first actual edit.
+    if page.source_modified_at is None:
+        return last_sync is None or modified > last_sync
+    return modified > page.source_modified_at
 
 
 def _build_fresh_notebook_update(
@@ -66,8 +81,11 @@ class SyncService:
         ocr_client: "OCRClient | None" = None,
         force: bool = False,
         page_worker_concurrency: int = settings.SYNC_PAGE_WORKER_CONCURRENCY,
+        *,
+        checkpoint: "SectionCheckpoint | None" = None,
     ) -> None:
         self._session = session
+        self.checkpoint = checkpoint
         self._graph_client = graph_client
         self._msal_client = msal_client
         self._ocr_client = ocr_client
@@ -213,6 +231,8 @@ class SyncService:
     ) -> list[NotebookResponse]:
         """Names-only Graph discovery: list → upsert → delete-stale. Shared by full sync and refresh."""
         graph_notebooks = await self._graph_client.get_notebooks(access_token, connection_key=connection_key)
+        if self.checkpoint is not None and not graph_notebooks.complete:
+            raise RuntimeError("Incomplete notebook listing")
         graph_notebook_ids = {graph_notebook.id for graph_notebook in graph_notebooks.items}
         logger.info("Found %d notebooks in Graph", len(graph_notebooks.items))
 
@@ -318,6 +338,8 @@ class SyncService:
             notebook.onenote_id,
             connection_key=connection_key,
         )
+        if self.checkpoint is not None and not graph_sections.complete:
+            raise RuntimeError("Incomplete section listing")
         graph_section_ids = {graph_section.id for graph_section in graph_sections.items}
         logger.info("  Found %d sections", len(graph_sections.items))
 
@@ -341,6 +363,23 @@ class SyncService:
                     "  Skipping delete of %d section(s) — Graph section list was incomplete; not treating absence as deletion",
                     len(sections_to_delete),
                 )
+
+        if self.checkpoint is not None:
+            await self._session.commit()  # release the transaction before Graph pagination
+            for section in db_sections:
+                if section.id in self.checkpoint.done:
+                    continue
+                pages = await self._graph_client.get_pages(
+                    access_token, section.onenote_id, connection_key=connection_key,
+                )
+                if not pages.complete:
+                    raise RuntimeError("Incomplete page listing")
+                plan = await self._sync_section_metadata(
+                    section, pages.items, notebook.last_synced_at, pages_complete=True,
+                )
+                await self._sync_page_contents(plan.pages_to_sync, access_token, connection_key=connection_key)
+                await self.checkpoint.finish_section(section.id, plan.latest_page_modified)
+            return self.checkpoint.latest
 
         section_pages = await self._fetch_pages_for_sections(
             db_sections,
@@ -455,14 +494,16 @@ class SyncService:
         to_sync: list[PageContentSyncCandidate] = []
         skipped = []
         for graph_page in graph_pages:
-            db_page = db_pages_map.get(graph_page.id)
-            if db_page and (
+            db_page = db_pages_map[graph_page.id]
+            if (
                 self._force
-                or notebook_last_synced_at is None
-                or graph_page.last_modified_datetime > notebook_last_synced_at
-                or db_page.sync_status == PageSyncStatus.FAILED
+                or db_page.sync_status != PageSyncStatus.FRESH
+                or _source_changed(db_page, graph_page.last_modified_datetime, notebook_last_synced_at)
             ):
-                to_sync.append(PageContentSyncCandidate(section_name=section.display_name, page=db_page))
+                to_sync.append(PageContentSyncCandidate(
+                    section_name=section.display_name, page=db_page,
+                    source_modified_at=graph_page.last_modified_datetime,
+                ))
             else:
                 logger.info(
                     "    Skipping '%s' — last modified %s, last sync %s",
@@ -500,7 +541,7 @@ class SyncService:
                 result = await self._build_page_content_result(
                     candidate.page, access_token, connection_key=connection_key,
                 )
-                await self._apply_page_content_result(result)
+                await self._apply_page_content_result(result, candidate.source_modified_at)
                 self._log_page_progress(index, len(candidates), result)
             return
 
@@ -517,7 +558,7 @@ class SyncService:
                     candidate.page, access_token, connection_key=connection_key,
                 )
             async with apply_lock:
-                await self._apply_page_content_result(result)
+                await self._apply_page_content_result(result, candidate.source_modified_at)
                 completed += 1
                 self._log_page_progress(completed, len(candidates), result)
 
@@ -601,6 +642,8 @@ class SyncService:
                 sync_status=PageSyncStatus.FRESH,
             )
         except Exception as error:
+            if settings.LAMBDA_COMPONENT:
+                raise
             logger.exception("      Failed to sync content for page '%s'", page.title or page.onenote_id)
             return PageContentSyncResult(
                 page_id=page.id,
@@ -634,6 +677,8 @@ class SyncService:
                     connection_key=connection_key,
                 )
             except Exception as error:
+                if settings.LAMBDA_COMPONENT:
+                    raise
                 logger.warning("        Failed to fetch image: %s", error)
         return image_bytes_map
 
@@ -711,12 +756,13 @@ class SyncService:
             text_parts.append(ocr_text)
         return "\n\n".join(text_parts)
 
-    async def _apply_page_content_result(self, result: PageContentSyncResult) -> None:
+    async def _apply_page_content_result(self, result: PageContentSyncResult, source_modified_at: datetime | None = None) -> None:
         if result.sync_status == PageSyncStatus.FRESH and result.content is not None:
             await self._page_repo.update(
                 result.page_id,
                 PageUpdate(
                     content=result.content,
+                    source_modified_at=source_modified_at,
                     sync_status=PageSyncStatus.FRESH,
                 ),
             )
