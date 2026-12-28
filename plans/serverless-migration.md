@@ -1,11 +1,19 @@
 # OneNote MCP offline migration
 
-**Draft for review · 2026-12-27.** Downtime is acceptable. The first milestone
-is a verified copy of the notes that we can search without running OCR again.
-We can retire Railway and pause there indefinitely before building the replacement.
-Source checks and a synthetic encrypted restore passed. No production export,
-shutdown or transfer has occurred. Keep account details, backup manifests and
-measurements from the live database outside this public repository.
+**Progress · 2026-12-28.** The app is offline. The Neon restore was verified,
+including the existing OCR data. A local encrypted backup was retained and the
+Railway Hobby subscription was cancelled. Keep account details, backup manifests
+and measurements from the live database outside this public repository.
+
+The [Terraform account check](../infra/README.md) passed against the live
+Ohio S3 backend with the restricted deployment user. The plan reported zero
+changes. The bucket has versioning, SSE-S3 encryption and all four public access
+blocks enabled. IAM, the bucket and the budget are managed outside this plan.
+
+Next, build and test the Lambda API package locally. Before granting deployment
+permissions, enroll MFA for the deployment user and check the budget recipient
+status. Review the API plan and expected costs before applying it. Leave the
+worker and schedules disabled during the first API test.
 
 ## Who does what
 
@@ -85,9 +93,9 @@ before schema changes and refresh backups after writes resume.
 
 ## AWS account logistics for a Waterloo student
 
-**Wait until the deployment is ready to test.** No AWS account is needed for the
-backup, Neon restore or local development. Check for an existing AWS account first.
-A student login or AWS Builder ID is separate from a hosting account.
+The account is on the Free plan. Check the console for the remaining credit
+balance and the plan end date before deployment. A student login or AWS Builder
+ID is separate from a hosting account.
 
 - **Optional student benefit.** I could not verify a Waterloo-wide AWS hosting
   grant for personal projects. [AWS Student Rewards](https://builder.aws.com/content/3I1qkUtKhwU6K1VaGkfYRwtbz3o/introducing-student-rewards-on-aws-builder-center)
@@ -101,20 +109,21 @@ A student login or AWS Builder ID is separate from a hosting account.
   payment method and phone checks, select Basic support and enable root MFA.
   Under the [Free Tier terms](https://aws.amazon.com/free/free-tier-faqs/), eligible
   new customers get $100 on [either plan](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html)
-  and can earn up to $100 more. Two deadlines run from signup.
+  and can earn up to $100 more.
   The **Free plan** ends after six months or when credits run out, whichever
   happens first. AWS suspends access at expiry even with credits left.
-  Upgrade before expiry for uninterrupted hosting. **Introductory credits**
-  carry over on upgrade and expire 12 months after signup. Choose Free for a
-  supported trial and set a month-five reminder, or Paid from day one for
-  uninterrupted hosting if comfortable with billing beyond eligible credits.
+  Decide in month five whether to upgrade or shut down. Check the account's
+  credit expiration date in AWS before relying on credits after an upgrade.
 - **Existing or former AWS customer.** Do not assume eligibility for introductory
   credits. Check Billing for actual allowances. The [paid plan](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html)
   can incur charges beyond allowances, including services credits do not cover.
 - **Access and spending.** Naeem signs in with a non-root deployment identity via
   [AWS CLI temporary credentials](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sign-in.html).
-  Codex verifies the account and region, checks Terraform access and sets monthly
-  spend alerts at $1 and $3 before deploying workloads. [Budget alerts](https://docs.aws.amazon.com/cost-management/latest/userguide/bcm-lite-view-budget.html)
+  Codex checks the account and region using the [Terraform preflight](../infra/README.md).
+  The recurring $10 AWS budget tracks monthly unblended costs across services,
+  excluding credits. Its three actual-cost email thresholds are $1, $3 and $10.
+  Confirm the [recipient is active](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-email-recipients.html)
+  before deploying. [Budget alerts](https://docs.aws.amazon.com/cost-management/latest/userguide/bcm-lite-view-budget.html)
   can lag and do not cap spending. Limit concurrency and log retention as well.
 
 ## Architecture when the app resumes
