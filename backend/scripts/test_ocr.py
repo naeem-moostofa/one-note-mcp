@@ -27,13 +27,14 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.clients.graph_client import GraphClient, composite_page
+from app.clients.graph_client import composite_page
 from app.clients.msal_client import get_msal_client
 from app.clients.ocr_client import get_ocr_client
 from app.core.database import AsyncSessionLocal
 from app.core.encryption import decrypt
 from app.core.exceptions import MSALAuthError
 from app.models import MicrosoftConnection, Notebook, Page, Section
+from app.services.graph_rate_limiter import create_graph_client
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -130,7 +131,7 @@ async def main(
     target_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Output dir: %s", target_dir.resolve())
 
-    async with GraphClient() as graph_client:
+    async with create_graph_client() as graph_client:
         logger.info("Fetching page HTML + InkML from Graph...")
         page_content = await graph_client.get_page_content_with_ink(
             access_token,

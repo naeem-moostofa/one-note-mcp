@@ -206,8 +206,8 @@ class GraphBudget(Base):
 class SyncJob(Base):
     """Durable unit of sync work drained by the single worker process (Phase 2).
 
-    Every sync entry point (UI, cron, CLI) is a producer that enqueues a row here; exactly one
-    worker claims and runs them, so the in-process Graph rate limiter governs one executor. The
+    Every sync entry point (UI, cron, CLI) is a producer that enqueues a row here. The
+    Lambda worker and live notebook listings share a GraphBudget per Microsoft connection. The
     two partial unique indexes enforce "at most one active job" per notebook (for content jobs)
     and per connection (for discovery jobs), making enqueue idempotent under spam-clicks and
     overlapping cron runs. See plans/sync-rate-limit-fix-plan.md."""

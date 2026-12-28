@@ -1,8 +1,9 @@
 import ssl
 
 import certifi
-from sqlalchemy import URL
+from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import URL
 
 
 class Settings(BaseSettings):
@@ -38,15 +39,13 @@ class Settings(BaseSettings):
     WORKOS_CLIENT_ID: str = ""
     WORKOS_AUTHKIT_DOMAIN: str = ""     # issuer; JWKS + AS metadata discovered from here
     SYNC_PAGE_WORKER_CONCURRENCY: int = 3
-    SYNC_GRAPH_CONCURRENCY: int = 5
-    # OneNote per-app-per-user request limits; graph_client enforces these per Microsoft
+    SYNC_GRAPH_CONCURRENCY: PositiveInt = 5
+    # OneNote per-app-per-user request limits, enforced per Microsoft
     # connection. The documented maxima are 120/min and 400/hr, but the per-image `$value`
     # route throttles below those, so the per-minute knob is set under the documented max
     # to stop 429s clustering at the window edge. Tuning direction is *down*, never up.
-    SYNC_GRAPH_RATE_PER_MINUTE: int = 90
-    SYNC_GRAPH_RATE_PER_HOUR: int = 400
-    SYNC_GRAPH_BUDGET_IDLE_EVICT_S: float = 30 * 60
-    SYNC_GRAPH_BUDGET_EVICT_INTERVAL_S: float = 60
+    SYNC_GRAPH_RATE_PER_MINUTE: PositiveInt = 90
+    SYNC_GRAPH_RATE_PER_HOUR: PositiveInt = 400
     SYNC_VISION_CONCURRENCY: int = 10
 
     # PDF file-printout extraction (see plans/attachment-fetch-optimization.md). A PDF printout's

@@ -9,11 +9,10 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.clients.graph_budget import GraphDeferred
-from app.clients.graph_client import GraphClient
 from app.clients.msal_client import get_msal_client
 from app.clients.ocr_client import get_ocr_client
 from app.core.database import AsyncSessionLocal, engine
+from app.core.exceptions import GraphDeferred
 from app.models import (
     MicrosoftConnection,
     Notebook,
@@ -27,6 +26,7 @@ from app.models import (
 from app.repositories.notebook_repository import NotebookRepository
 from app.repositories.sync_job_repository import SyncJobRepository
 from app.schemas import NotebookUpdate, SyncJobResponse
+from app.services.graph_rate_limiter import create_graph_client
 from app.services.sync_service import SyncService, _build_fresh_notebook_update
 from sync.run import enqueue_jobs
 from sync.worker import retry_delay_seconds
@@ -130,7 +130,7 @@ async def claim() -> SyncJobResponse | None:
 async def execute(job, deadline):
     async with (
         JobSession(engine, expire_on_commit=False, info={"job": job}) as session,
-        GraphClient() as graph,
+        create_graph_client() as graph,
     ):
         row = await session.get(SyncJob, job.id)
         if row is None:

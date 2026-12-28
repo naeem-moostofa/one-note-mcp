@@ -275,8 +275,30 @@ Replace the perpetual [poll loop](../backend/sync/worker.py) with a bounded drai
 Check [regional concurrency quotas](https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html)
 before setting reserved concurrency to one. Use a database lease with a fencing
 token to prevent concurrent drains. Per-job leases alone allow different jobs
-to run at once. Persist per-connection Graph budgets and
-retry deadlines across cold starts. Include live notebook listing in that budget.
+to run at once.
+
+### Graph rate limits
+
+The API, live MCP notebook listing and sync worker share one Neon row per
+Microsoft connection. Search and snippet expansion read stored notes and spend
+no Graph quota. No Redis service or periodic cleanup job is required.
+
+- The [Graph client](../backend/app/clients/graph_client.py) asks for a slot
+  before every HTTP attempt, including retries and subsequent pages.
+- The [limiter](../backend/app/services/graph_rate_limiter.py) checks rolling
+  limits of 90 starts per minute and 400 per hour. The
+  [repository](../backend/app/repositories/graph_budget_repository.py) locks
+  the row, reads the database clock and saves the updated timestamps in one
+  short transaction. The lock is released before HTTP. Failed attempts still
+  count. A crash before sending can cost one unused slot.
+- Graph 429 and 503 responses extend the shared cooldown using the numeric
+  `Retry-After` delay, defaulting to 60 seconds on Lambda. A shorter cooldown
+  cannot replace a longer one. The REST API returns 429 with a retry delay.
+  The worker keeps committed progress and reschedules without sleeping.
+- Local development and read-only probes use the same rolling limits in memory.
+  They wait in-process and cannot coordinate across separate processes.
+
+### Worker recovery
 
 1. Claim a job with a lease generation. Require the same generation for all
    checkpoint and completion writes so a timed-out owner cannot overwrite a retry.

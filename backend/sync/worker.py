@@ -33,6 +33,7 @@ from app.models import NotebookSyncStatus, SyncJobKind, SyncJobSource
 from app.repositories.notebook_repository import NotebookRepository
 from app.repositories.sync_job_repository import SyncJobRepository
 from app.schemas import NotebookUpdate, SyncJobResponse
+from app.services.graph_rate_limiter import create_graph_client
 from app.services.sync_service import SyncService, _build_fresh_notebook_update
 
 logging.basicConfig(
@@ -103,7 +104,7 @@ class SyncWorker:
         logger.info("Sync worker starting (sole Graph executor)")
         if install_signal_handlers:
             self._install_signal_handlers()
-        async with GraphClient() as graph_client:
+        async with create_graph_client() as graph_client:
             self._graph_client = graph_client
             self._msal_client = get_msal_client()
             self._ocr_client = get_ocr_client()

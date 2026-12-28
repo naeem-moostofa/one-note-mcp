@@ -27,11 +27,12 @@ import asyncio
 import logging
 from datetime import datetime, timedelta
 
-from app.clients.graph_client import GraphClient, GraphConnectionKey
+from app.clients.graph_client import GraphConnectionKey
 from app.clients.msal_client import get_msal_client
 from app.clients.ocr_client import get_ocr_client
 from app.core.database import AsyncSessionLocal, engine
 from app.schemas import NotebookFilter
+from app.services.graph_rate_limiter import create_graph_client
 from app.services.notebook_service import NotebookService
 from app.services.sync_service import SyncService
 
@@ -101,7 +102,7 @@ async def _pick_notebook(
 
 
 async def _run(notebook_id_override: int | None, small_threshold: int, use_ocr: bool) -> None:
-    async with GraphClient() as graph_client:
+    async with create_graph_client() as graph_client:
         async with AsyncSessionLocal() as session:
             service = SyncService(
                 session=session,

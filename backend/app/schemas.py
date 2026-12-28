@@ -427,6 +427,11 @@ class MSALSilentTokenResult(BaseModel):
     serialized_cache: str
 
 
+class GraphBudgetState(BaseModel):
+    starts: list[datetime] = Field(default_factory=list)
+    retry_at: datetime | None = None
+
+
 class GraphNotebook(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 

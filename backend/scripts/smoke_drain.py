@@ -17,12 +17,10 @@ from unittest.mock import AsyncMock, Mock, patch
 
 
 async def check():
-    from sqlalchemy import func, select, text, update
-
-    from app.clients.graph_budget import GraphDeferred, reserve
     from app.clients.graph_client import GraphClient
     from app.core.config import settings
     from app.core.database import AsyncSessionLocal
+    from app.core.exceptions import GraphDeferred
     from app.models import (
         MicrosoftConnection,
         Notebook,
@@ -43,6 +41,7 @@ async def check():
     from app.services.notebook_service import NotebookService
     from app.services.sync_dispatch import DispatchError
     from app.services.sync_service import SyncService
+    from sqlalchemy import func, select, text, update
     from sync import drain
 
     async with AsyncSessionLocal.begin() as db:
@@ -162,23 +161,106 @@ async def check():
             assert await db.scalar(select(func.count(Page.id))) == 2
             assert await drain.next_wake() is not None
 
-    # API and worker share this same connection's rolling budget.
-    settings.SYNC_GRAPH_RATE_PER_MINUTE = 1
-    await reserve(1)
-    try:
-        await reserve(1)
-    except GraphDeferred:
-        pass
-    else:
-        raise AssertionError("Minute limit bypassed")
-    settings.SYNC_GRAPH_RATE_PER_MINUTE = 90
-    for cooldown in (60, None):
+    await check_graph_limits()
+
+
+async def check_graph_limits():
+    import httpx
+    from app.clients.graph_client import GraphClient
+    from app.core.config import settings
+    from app.core.database import AsyncSessionLocal
+    from app.core.exceptions import GraphDeferred
+    from app.models import GraphBudget, MicrosoftConnection, User
+    from app.schemas import GraphBudgetState
+    from app.services.graph_rate_limiter import (
+        SharedGraphRateLimiter,
+        _reserve,
+        create_graph_client,
+    )
+
+    async def deferred(attempt):
         try:
-            await reserve(1, cooldown=cooldown)
+            await attempt
         except GraphDeferred as error:
-            assert error.retry_at > datetime.now(UTC)
-        else:
-            raise AssertionError("Retry deadline not persisted")
+            return error.retry_at
+        raise AssertionError("Expected Graph deferral")
+
+    now = datetime.now(UTC)
+    minute, hour = timedelta(minutes=1), timedelta(hours=1)
+    with patch.multiple(settings, SYNC_GRAPH_RATE_PER_MINUTE=1, SYNC_GRAPH_RATE_PER_HOUR=2):
+        # The hour wins when both windows are full. Exact boundaries are reusable.
+        state = GraphBudgetState(starts=[now - 2 * minute, now])
+        assert _reserve(state, now) == now - 2 * minute + hour
+        assert _reserve(state, now - 2 * minute + hour) is None
+        assert len(state.starts) == 2
+        assert _reserve(state, now - minute + hour) == now + hour
+        assert _reserve(state, now + hour) is None
+        assert _reserve(GraphBudgetState(starts=[now]), now + minute) is None
+
+        # Race independent sessions against a missing row. Only one may reserve.
+        results = await asyncio.gather(
+            *(SharedGraphRateLimiter().acquire(1) for _ in range(8)), return_exceptions=True
+        )
+        assert results.count(None) == 1, results
+        assert sum(isinstance(r, GraphDeferred) for r in results) == 7, results
+        async with AsyncSessionLocal() as db:
+            starts = (await db.get(GraphBudget, 1)).starts
+            assert len(starts) == 1
+            assert all(r.retry_at == starts[0] + minute for r in results if r is not None)
+
+    async with AsyncSessionLocal.begin() as db:
+        db.add(User(id=2, microsoft_oid="two", email="two@test.invalid", display_name="two"))
+        await db.flush()
+        db.add(MicrosoftConnection(id=2, user_id=2, encrypted_msal_token_cache="fake"))
+
+    # Throttling on beta must not trigger the HTML fallback or an immediate retry.
+    respond = Mock(return_value=httpx.Response(429, headers={"Retry-After": "300"}))
+    async with GraphClient(limiter=SharedGraphRateLimiter(), transport=httpx.MockTransport(respond)) as graph:
+        until = await deferred(graph.get_page_content_with_ink("test", "page", connection_key=1))
+        assert until >= now + timedelta(seconds=300)
+        respond.assert_called_once()
+
+    # A shorter concurrent cooldown cannot undo the first one. New API/worker
+    # clients must see the deadline before issuing any HTTP request.
+    assert await deferred(SharedGraphRateLimiter().throttle(1, 5)) == until
+    for component in ("api", "worker"):
+        with patch.object(settings, "LAMBDA_COMPONENT", component):
+            async with create_graph_client() as graph:
+                with patch.object(graph._client, "get") as get:
+                    assert await deferred(graph.get_notebooks("test", connection_key=1)) == until
+                    get.assert_not_called()
+    await SharedGraphRateLimiter().acquire(2)
+    async with AsyncSessionLocal() as db:
+        assert len((await db.get(GraphBudget, 1)).starts) == 2
+        assert len((await db.get(GraphBudget, 2)).starts) == 1
+
+    # A rejected reservation must not fall back to another endpoint or send unmetered HTTP.
+    respond.reset_mock()
+    limiter = SharedGraphRateLimiter()
+    failed = AsyncMock(side_effect=RuntimeError("database unavailable"))
+    with patch.object(limiter, "acquire", failed):
+        async with GraphClient(limiter=limiter, transport=httpx.MockTransport(respond)) as graph:
+            try:
+                await graph.get_page_content_with_ink("test", "page", connection_key=2)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("Expected reservation failure")
+            failed.assert_awaited_once()
+            respond.assert_not_called()
+
+    # A fresh local client must remember the previous client's minute limit.
+    with (
+        patch.multiple(settings, LAMBDA_COMPONENT="", SYNC_GRAPH_RATE_PER_MINUTE=1),
+        patch("app.services.graph_rate_limiter.datetime") as clock,
+        patch("app.services.graph_rate_limiter.asyncio.sleep", new_callable=AsyncMock) as sleep,
+    ):
+        clock.now.side_effect = [now, now, now + minute]
+        for _ in range(2):
+            async with create_graph_client() as graph:
+                with patch.object(graph._client, "get", return_value=Mock(status_code=200)):
+                    await graph.get_page_content("test", "page", connection_key=3)
+        sleep.assert_awaited_once_with(60)
 
 
 def main():

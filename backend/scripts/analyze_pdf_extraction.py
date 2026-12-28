@@ -23,12 +23,12 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 
-from app.clients.graph_client import GraphClient
 from app.clients.msal_client import get_msal_client
 from app.clients.ocr_client import get_ocr_client
 from app.core.database import AsyncSessionLocal
 from app.core.encryption import decrypt
 from app.repositories.microsoft_connection_repository import MicrosoftConnectionRepository
+from app.services.graph_rate_limiter import create_graph_client
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("analyze")
@@ -55,7 +55,7 @@ async def _download_pdf(notebook_filter: str, attachment_filter: str, dest: Path
         return None
 
     msal_client = get_msal_client()
-    async with GraphClient() as graph:
+    async with create_graph_client() as graph:
         for connection in connections:
             try:
                 token = msal_client.acquire_token_silent(decrypt(connection.encrypted_msal_token_cache)).access_token

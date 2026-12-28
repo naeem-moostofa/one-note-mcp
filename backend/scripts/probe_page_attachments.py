@@ -33,11 +33,11 @@ from bs4 import BeautifulSoup
 
 OUT_DIR = Path(__file__).parent / "_probe_out"
 
-from app.clients.graph_client import GraphClient
 from app.clients.msal_client import get_msal_client
 from app.core.database import AsyncSessionLocal
 from app.core.encryption import decrypt
 from app.repositories.microsoft_connection_repository import MicrosoftConnectionRepository
+from app.services.graph_rate_limiter import create_graph_client
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("probe")
@@ -179,7 +179,7 @@ async def main() -> None:
     attachment_objects_seen = 0
     extractions: list[dict] = []  # {notebook, attachment, result|error}
 
-    async with GraphClient() as graph:
+    async with create_graph_client() as graph:
             for connection in connections:
                 try:
                     token_result = msal_client.acquire_token_silent(decrypt(connection.encrypted_msal_token_cache))

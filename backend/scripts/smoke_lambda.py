@@ -116,9 +116,24 @@ elif "--workos" in sys.argv:
     meta = request("/.well-known/oauth-protected-resource", method="GET")
     assert meta["statusCode"] == 200 and "example.test/mcp" in meta["body"], meta
 else:
+    from datetime import datetime, timedelta
+
+    from app.core.auth import get_current_user_id
+    from app.core.exceptions import GraphDeferred
+    from app.routers.deps import get_sync_service
     from app.schemas import ResolvedMCPConnection, SearchSnippet
     from app.services.mcp_connection_service import MCPConnectionService
     from app.services.search_service import SearchService
+
+    async def throttled():
+        raise GraphDeferred(datetime.now(UTC) + timedelta(minutes=5))
+
+    with patch.dict(
+        lambda_api.app.dependency_overrides,
+        {get_current_user_id: lambda: 1, get_sync_service: throttled},
+    ):
+        limited = request("/api/notebooks/refresh")
+        assert limited["statusCode"] == 429 and 295 <= int(limited["headers"]["retry-after"]) <= 300
 
     async def resolve(token):
         if token in ("onmcp_alice", "onmcp_bob"):

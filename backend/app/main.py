@@ -1,17 +1,19 @@
 import asyncio
 import logging
+import math
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.routing import Route
 
-from app.clients.graph_client import GraphClient
 from app.core.config import settings
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, GraphDeferred
 from app.mcp.server import mcp_app
 from app.routers import auth, mcp_connections, me, notebooks, oauth_bridge
+from app.services.graph_rate_limiter import create_graph_client
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +48,7 @@ async def lifespan(app: FastAPI):
     # FastMCP's streamable-http transport requires its lifespan to run so the
     # session manager is initialised — Starlette's mount() doesn't propagate
     # nested lifespans, so we drive it from ours.
-    async with GraphClient() as graph_client:
+    async with create_graph_client() as graph_client:
         app.state.graph_client = graph_client
 
         # Optionally drain the sync queue in-process so a UI sync starts right away without a
@@ -93,4 +95,12 @@ _expose_mcp_well_known_at_root(app)
 # Maps domain errors → HTTP via each error's own status_code.
 @app.exception_handler(AppError)
 async def _app_error_handler(request, error: AppError):
-    return JSONResponse(status_code=error.status_code, content={"detail": str(error) or error.__class__.__name__})
+    headers = {}
+    if isinstance(error, GraphDeferred):
+        seconds = (error.retry_at - datetime.now(UTC)).total_seconds()
+        headers["Retry-After"] = str(max(1, math.ceil(seconds)))
+    return JSONResponse(
+        status_code=error.status_code,
+        content={"detail": str(error) or error.__class__.__name__},
+        headers=headers,
+    )
