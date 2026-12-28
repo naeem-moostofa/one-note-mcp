@@ -17,7 +17,6 @@ _HOUR = timedelta(hours=1)
 
 def _reserve(state: GraphBudgetState, now: datetime) -> datetime | None:
     """Append one start if allowed, otherwise return the latest blocking deadline."""
-    state.starts = [start for start in state.starts if start > now - _HOUR]
     allowed_at = max(now, state.retry_at or now)
     for limit, window in (
         (settings.SYNC_GRAPH_RATE_PER_MINUTE, _MINUTE),
@@ -28,6 +27,9 @@ def _reserve(state: GraphBudgetState, now: datetime) -> datetime | None:
             allowed_at = max(allowed_at, state.starts[-limit] + window)
     if allowed_at > now:
         return allowed_at
+    # Expired starts cannot block a request. Only prune when recording a new one.
+    cutoff = now - _HOUR
+    state.starts = [start for start in state.starts if start > cutoff]
     state.starts.append(now)
     return None
 
@@ -39,7 +41,7 @@ class SharedGraphRateLimiter:
         async with AsyncSessionLocal.begin() as session:
             budgets = GraphBudgetRepository(session)
             state = await budgets.lock(connection_id)
-            retry_at = _reserve(state, await budgets.now())
+            retry_at = _reserve(state, state.checked_at)
             if retry_at is not None:
                 raise GraphDeferred(retry_at)
             await budgets.save_starts(connection_id, state.starts)
@@ -64,18 +66,22 @@ class LocalGraphRateLimiter:
     def __init__(self) -> None:
         self._budgets: dict[int, _LocalBudget] = {}
 
+    def _budget_for(self, connection_id: int, now: datetime) -> _LocalBudget:
+        if connection_id not in self._budgets:
+            # Evict idle connections only when adding a new one.
+            cutoff = now - _HOUR
+            self._budgets = {
+                key: state for key, state in self._budgets.items()
+                if (state.starts and state.starts[-1] > cutoff)
+                or (state.retry_at and state.retry_at > now)
+            }
+            self._budgets[connection_id] = _LocalBudget()
+        return self._budgets[connection_id]
+
     async def acquire(self, connection_id: int) -> None:
         while True:
             now = datetime.now(UTC)
-            if connection_id not in self._budgets:
-                # Retain the full hourly window, including across separate client lifetimes.
-                self._budgets = {
-                    key: state for key, state in self._budgets.items()
-                    if (state.starts and state.starts[-1] > now - _HOUR)
-                    or (state.retry_at and state.retry_at > now)
-                }
-                self._budgets[connection_id] = _LocalBudget()
-            state = self._budgets[connection_id]
+            state = self._budget_for(connection_id, now)
             # No await between checking and recording on the local event loop.
             retry_at = _reserve(state, now)
             if retry_at is None:

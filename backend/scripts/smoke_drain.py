@@ -171,12 +171,14 @@ async def check_graph_limits():
     from app.core.database import AsyncSessionLocal
     from app.core.exceptions import GraphDeferred
     from app.models import GraphBudget, MicrosoftConnection, User
+    from app.repositories.graph_budget_repository import GraphBudgetRepository
     from app.schemas import GraphBudgetState
     from app.services.graph_rate_limiter import (
         SharedGraphRateLimiter,
         _reserve,
         create_graph_client,
     )
+    from sqlalchemy import func, select, text
 
     async def deferred(attempt):
         try:
@@ -196,6 +198,9 @@ async def check_graph_limits():
         assert _reserve(state, now - minute + hour) == now + hour
         assert _reserve(state, now + hour) is None
         assert _reserve(GraphBudgetState(starts=[now]), now + minute) is None
+        blocked = GraphBudgetState(starts=[now - hour, now])
+        assert _reserve(blocked, now) == now + minute
+        assert blocked.starts == [now - hour, now]
 
         # Race independent sessions against a missing row. Only one may reserve.
         results = await asyncio.gather(
@@ -207,6 +212,21 @@ async def check_graph_limits():
             starts = (await db.get(GraphBudget, 1)).starts
             assert len(starts) == 1
             assert all(r.retry_at == starts[0] + minute for r in results if r is not None)
+
+    # A queued reservation needs the time when it wins the lock, even if it waited
+    # long enough for a rate window to expire. Observe the wait on this test DB.
+    async with AsyncSessionLocal.begin() as waiter:
+        pid = await waiter.scalar(select(func.pg_backend_pid()))
+        async with AsyncSessionLocal.begin() as holder:
+            await GraphBudgetRepository(holder).lock(1)
+            pending = asyncio.create_task(GraphBudgetRepository(waiter).lock(1))
+            async with asyncio.timeout(5):
+                while not await holder.scalar(
+                    text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))"), {"pid": pid}
+                ):
+                    await asyncio.sleep(0.01)
+            before_release = await holder.scalar(select(func.clock_timestamp()))
+        assert (await pending).checked_at >= before_release
 
     async with AsyncSessionLocal.begin() as db:
         db.add(User(id=2, microsoft_oid="two", email="two@test.invalid", display_name="two"))

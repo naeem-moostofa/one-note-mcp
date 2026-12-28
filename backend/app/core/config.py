@@ -40,10 +40,8 @@ class Settings(BaseSettings):
     WORKOS_AUTHKIT_DOMAIN: str = ""     # issuer; JWKS + AS metadata discovered from here
     SYNC_PAGE_WORKER_CONCURRENCY: int = 3
     SYNC_GRAPH_CONCURRENCY: PositiveInt = 5
-    # OneNote per-app-per-user request limits, enforced per Microsoft
-    # connection. The documented maxima are 120/min and 400/hr, but the per-image `$value`
-    # route throttles below those, so the per-minute knob is set under the documented max
-    # to stop 429s clustering at the window edge. Tuning direction is *down*, never up.
+    # OneNote allows 120/min and 400/hour per app and user. Keep headroom because
+    # image downloads have returned 429s below the published minute limit.
     SYNC_GRAPH_RATE_PER_MINUTE: PositiveInt = 90
     SYNC_GRAPH_RATE_PER_HOUR: PositiveInt = 400
     SYNC_VISION_CONCURRENCY: int = 10

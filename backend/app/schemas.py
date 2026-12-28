@@ -432,6 +432,10 @@ class GraphBudgetState(BaseModel):
     retry_at: datetime | None = None
 
 
+class LockedGraphBudget(GraphBudgetState):
+    checked_at: datetime
+
+
 class GraphNotebook(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
