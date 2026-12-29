@@ -8,8 +8,10 @@ and measurements from the live database outside this public repository.
 **Ready for review, no application deployment.** The [runbook](../infra/README.md)
 covers the staged plans, configuration and recovery. The restricted CLI identity
 can plan against the private, versioned and encrypted S3 state bucket in Ohio.
-Before the IAM updates, the API-only plan proposed 14 additions. The full manual-sync plan proposed
-28 additions from the same empty state. Neither proposed changes or deletions.
+The `alerts` stage is live. After test cleanup its plan reported no changes.
+From that state the API-only plan proposed 14 additions. The manual-sync
+plan proposed 30 additions and one SNS topic policy update to allow the
+additional alarms. Both application plans remain unapplied and propose no deletions.
 The login, state bucket and budget are managed outside this stack.
 
 | Check | Evidence |
@@ -18,6 +20,7 @@ The login, state bucket and budget are managed outside this stack.
 | Neon | Read-only pooled TLS connections, prepared statements and transaction-local timeouts passed. No live migration was run. |
 | Schema and retained data | Rehearsed upgrade, downgrade and upgrade against a temporary PostgreSQL 18 restore. Existing data digests matched, and search and expansion worked across sessions. |
 | Worker | Disposable Postgres tests covered stale ownership, duplicate delivery, missed dispatch, throttle recovery, page resume, OCR reuse and incomplete listings. Graph and Vision were simulated. |
+| Alarm delivery | On 2026-12-29 a synthetic failed job entered a dedicated log group at 09:53:17 UTC. CloudWatch counted one failure, entered ALARM and delivered the matching SNS email to the inbox at 09:54:47 UTC. The test alarm, filter, log group and publisher permission were removed. The subscription remained confirmed. |
 
 **AWS setup.** The deployment user has a passkey. AWS Budgets shows the email
 verified for the $1, $3 and $10 alerts. The [deployment policies](../infra/README.md#deployment-permissions)
@@ -25,10 +28,13 @@ are configured. IAM simulation allowed updating the API function, denied its
 deletion and denied both actions on an unrelated function. Narrow the API
 Gateway permissions once AWS assigns an API ID.
 
-**Next release gates.** Refresh the deployment user's CLI login and review
-a new plan with the bounded roles and named artifact bucket. Approve the API-only
-release before changing the live schema, creating SSM parameters or applying any
-plan. Leave sync disabled until real OAuth, MCP, latency and cost checks pass.
+**Next release gates.** Review the API plan with the bounded roles and named
+artifact bucket. Approve the API-only release before changing the live schema,
+creating SSM parameters or deploying application resources. Check the live
+API alarm before opening traffic and the three additional alarms before
+starting sync. The [isolated delivery test](../infra/README.md#verify-alarm-delivery-before-release)
+exercised the shared filter and email path. It did not run the actual worker.
+Leave sync disabled until real OAuth, MCP, latency and cost checks pass.
 The new API can still refresh notebook names from Graph during live listing.
 
 ## Who does what
