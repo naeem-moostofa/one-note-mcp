@@ -75,7 +75,8 @@ resource "aws_scheduler_schedule" "daily" {
 
 resource "aws_cloudwatch_metric_alarm" "failed" {
   count               = local.sync ? 1 : 0
-  alarm_name          = "${local.prefix}-dead-letters"
+  alarm_name          = local.queue_alarm_name
+  alarm_actions       = [aws_sns_topic_policy.alerts[0].arn]
   namespace           = "AWS/SQS"
   metric_name         = "ApproximateNumberOfMessagesVisible"
   dimensions          = { QueueName = aws_sqs_queue.failed[0].name }

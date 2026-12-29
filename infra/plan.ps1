@@ -2,8 +2,9 @@
 # Run from a clean PowerShell session. Never applies changes.
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('bootstrap', 'api', 'manual', 'scheduled')]
-    [string]$Stage
+    [ValidateSet('bootstrap', 'alerts', 'api', 'manual', 'scheduled')]
+    [string]$Stage,
+    [switch]$TestAlarm
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -27,7 +28,8 @@ try {
     $env:AWS_PROFILE = $profileName
     $allowed = '-backend-config=allowed_account_ids=["' + $account + '"]'
     terraform "-chdir=$PSScriptRoot" init -input=false -lockfile=readonly "-backend-config=bucket=$bucket" $allowed
-    terraform "-chdir=$PSScriptRoot" plan -input=false -lock-timeout=30s "-var=aws_account_id=$account" "-var=stage=$Stage"
+    $test = $TestAlarm.IsPresent.ToString().ToLowerInvariant()
+    terraform "-chdir=$PSScriptRoot" plan -input=false -lock-timeout=30s "-var=aws_account_id=$account" "-var=stage=$Stage" "-var=test_alarm=$test"
 } finally {
     $env:AWS_PROFILE = $oldProfile
 }

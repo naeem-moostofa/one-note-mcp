@@ -5,6 +5,7 @@ No AWS, Graph, Vision or existing Postgres connection is used.
 """
 
 import asyncio
+import json
 import os
 import secrets
 import socket
@@ -160,6 +161,43 @@ async def check():
         async with AsyncSessionLocal() as db:
             assert await db.scalar(select(func.count(Page.id))) == 2
             assert await drain.next_wake() is not None
+
+        # The incomplete scan scheduled a retry. Exhaust it without raising out of Lambda.
+        async with AsyncSessionLocal.begin() as db:
+            await db.execute(
+                update(SyncJob)
+                .where(SyncJob.status == SyncJobStatus.PENDING)
+                .values(max_attempts=SyncJob.attempts + 1)
+            )
+        await due()
+        with patch("builtins.print") as output:
+            assert (await drain.drain({"action": "drain"}, context))["processed"] == 1
+        event = json.loads(output.call_args.args[0])
+        assert event["event"] == "sync_job" and event["result"] == "failed"
+        assert set(event) == {"event", "result", "attempt"}
+
+        # Lease exhaustion also needs a signal when the reaper finds no next job.
+        async with AsyncSessionLocal() as db:
+            await NotebookService(db).start_notebook_sync(1, 1)
+        orphan = await drain.claim()
+        async with AsyncSessionLocal.begin() as db:
+            await db.execute(
+                update(SyncJob)
+                .where(SyncJob.id == orphan.id)
+                .values(
+                    max_attempts=orphan.attempts,
+                    lease_expires_at=func.now() - timedelta(seconds=1),
+                )
+            )
+        with patch("builtins.print") as output:
+            assert await drain.claim() is None
+            assert await drain.claim() is None
+        output.assert_called_once()
+        assert json.loads(output.call_args.args[0]) == {
+            "event": "sync_job",
+            "result": "failed",
+            "reason": "lease_expired",
+        }
 
     await check_graph_limits()
 

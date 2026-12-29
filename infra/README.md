@@ -9,6 +9,7 @@ managed separately. This stack creates a separate private artifact bucket.
 | Stage | Desired resources |
 | --- | --- |
 | `bootstrap` | Identity check only, for empty state before the first deployment |
+| `alerts` | SNS topic, publisher policy and email subscription only. Optional disposable delivery test. |
 | `api` | HTTP API, published Lambda with live alias, runtime role, logs and error alarm. No worker. |
 | `manual` | API plus worker, continuation schedules, failure queue, alarms and a disabled daily schedule |
 | `scheduled` | Same as manual with discovery enabled daily at 07:00 UTC |
@@ -63,6 +64,8 @@ credentials. Select this user in the [CLI browser sign-in](https://docs.aws.amaz
 
 ```powershell
 aws login --profile onenote-mcp
+# Configure alert_email first. Run the alerts-only stage only before any app deployment.
+./infra/plan.ps1 -Stage alerts -TestAlarm
 ./infra/plan.ps1 -Stage api
 ./infra/plan.ps1 -Stage manual
 ```
@@ -77,11 +80,16 @@ Keep secrets out of Terraform. AWS Billing manages the monthly budget separately
 
 ## Deployment permissions
 
-The account administrator manages two additional IAM policies outside the stack.
+The account administrator manages three additional IAM policies outside the stack.
 The [workload grant](iam/OneNoteMCPDeployWorkload.json) and
 [runtime boundary](iam/OneNoteMCPRuntimeBoundary.json) are copies of the initial
 configuration. Replace `ACCOUNT_ID` with the verified account number before
 use. Keep the rendered copies outside the repo.
+
+* Attach [OneNoteMCPDeployAlerts](iam/OneNoteMCPDeployAlerts.json) to the
+  deployment user after replacing `ALERT_EMAIL` with the approved address.
+  This grant limits the SNS topic, subscription endpoint, worker metric filter
+  and test writes. Deletion is limited to the disposable alarm, filter and log group.
 
 * Create `OneNoteMCPRuntimeBoundary` as a managed policy. Terraform sets it as
   the [permissions boundary](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html)
@@ -102,7 +110,39 @@ use. Keep the rendered copies outside the repo.
   creation and service-linked role creation grants, and rerun the plan.
   Do this before adding other APIs to the region.
 
-## Before applying the first plan
+## Verify alarm delivery before release
+
+1. Store `alert_email` in the ignored `infra/alerts.auto.tfvars.json`. The
+   email is sensitive and present in the private encrypted state and saved plans.
+   Use the same address as the IAM grant. Budget email verification is separate.
+2. Review and apply the `alerts` stage with `test_alarm=true` only while
+   the app is undeployed. Expect the three SNS resources and a temporary
+   log group, filter and alarm. For later retests, keep the deployed stage.
+   Confirm the AWS SNS subscription email for `onenote-mcp-alerts` and
+   ensure it leaves pending status before sending the test.
+3. Send a synthetic event in Ohio. This uses the same JSON filter and SNS
+   topic as the worker, with a separate metric and no production job.
+
+```powershell
+$argsAWS = @('--profile', 'onenote-mcp', '--region', 'us-east-2',
+             '--log-group-name', '/onenote-mcp/delivery-test', '--log-stream-name', 'synthetic')
+aws logs create-log-stream @argsAWS
+$event = @{ timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            message = '{"event":"sync_job","result":"failed","attempt":3}' }
+aws logs put-log-events @argsAWS --log-events (ConvertTo-Json -InputObject @($event) -Compress)
+```
+
+4. Verify the transition to ALARM and **actual inbox receipt** for
+   `onenote-mcp-delivery-test`. Record the time and result without addresses or
+   confirmation links. Check spam. A repeat test requires another state transition.
+   Reapply the same stage with `test_alarm=false` to remove the three test
+   resources and revoke the test publisher. Leave the SNS route in place.
+5. Before opening API traffic, verify the API error alarm targets the topic.
+   Before manual sync, verify worker errors, visible dead letters and terminal
+   job failures also target it. A new alarm email is sent on entry into ALARM,
+   not for each failure while an alarm remains active.
+
+## Before applying the API plan
 
 1. Check deployment user MFA, the [budget recipient status](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-email-recipients.html)
    and the deployment policies above. Refresh the CLI session as the deployment
@@ -157,6 +197,8 @@ Vision can still repeat a call if the worker dies before the result commits.
 After 100 generations the worker stops yielding and fails the job for review.
 
 Inspect Lambda errors, the failed-event queue and structured `sync_job` results.
-CloudWatch alarms currently have no notification actions. Application-level
-failures handled inside the function may only appear in structured logs and
-Postgres. Reconcile failed jobs before enabling the daily schedule.
+The terminal failure alarm matches committed `sync_job` events with
+`result=failed`, including exhausted leases. Retries, yields and cancellations
+do not trigger it. Reconcile Postgres before enabling daily discovery. A
+crash between commit and log emission can lose a signal. A stuck pending
+job, skipped content or a handled HTTP error can also escape these alarms.

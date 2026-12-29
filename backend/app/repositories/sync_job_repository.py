@@ -213,6 +213,7 @@ class SyncJobRepository:
         ).all()
 
         return ReapResult(
+            failed_count=len(failed_notebook_ids),
             requeued_ids=list(requeued_ids),
             failed_notebook_ids=[nid for nid in failed_notebook_ids if nid is not None],
         )

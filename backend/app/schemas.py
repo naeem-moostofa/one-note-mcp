@@ -545,5 +545,6 @@ class SyncJobResponse(BaseModel):
 
 class ReapResult(BaseModel):
     """Outcome of one reaper sweep over expired-lease orphan jobs."""
+    failed_count: int = 0  # Includes discovery jobs without a notebook ID.
     requeued_ids: list[int] = Field(default_factory=list)
     failed_notebook_ids: list[int] = Field(default_factory=list)  # notebooks to reconcile -> FAILED

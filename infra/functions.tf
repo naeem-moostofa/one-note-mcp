@@ -2,7 +2,7 @@ variable "stage" {
   type        = string
   description = "Select the complete desired environment. Reducing the stage can delete resources."
   validation {
-    condition     = contains(["bootstrap", "api", "manual", "scheduled"], var.stage)
+    condition     = contains(["bootstrap", "alerts", "api", "manual", "scheduled"], var.stage)
     error_message = "Choose bootstrap, api, manual or scheduled."
   }
 }
@@ -14,7 +14,7 @@ variable "api_snapstart" {
 }
 
 locals {
-  active    = var.stage != "bootstrap"
+  active    = contains(["api", "manual", "scheduled"], var.stage)
   sync      = contains(["manual", "scheduled"], var.stage)
   daily     = var.stage == "scheduled"
   functions = toset(local.sync ? ["api", "worker"] : local.active ? ["api"] : [])
@@ -139,7 +139,7 @@ resource "aws_lambda_function" "app" {
         FAILURE_QUEUE     = aws_sqs_queue.failed[0].arn
     }))
   }
-  depends_on = [aws_iam_role_policy.lambda]
+  depends_on = [aws_iam_role_policy.lambda, aws_sns_topic_subscription.email]
 }
 
 resource "aws_lambda_alias" "live" {
@@ -151,7 +151,8 @@ resource "aws_lambda_alias" "live" {
 
 resource "aws_cloudwatch_metric_alarm" "errors" {
   for_each            = local.functions
-  alarm_name          = "${local.prefix}-${each.key}-errors"
+  alarm_name          = local.function_alarm_names[each.key]
+  alarm_actions       = [aws_sns_topic_policy.alerts[0].arn]
   namespace           = "AWS/Lambda"
   metric_name         = "Errors"
   dimensions          = { FunctionName = aws_lambda_function.app[each.key].function_name }

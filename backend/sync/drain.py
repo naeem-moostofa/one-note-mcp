@@ -122,9 +122,12 @@ async def claim() -> SyncJobResponse | None:
                 )
             )
         )
-        if await session.scalar(select(SyncJob.id).where(SyncJob.status == SyncJobStatus.RUNNING)):
-            return None
-        return await jobs.claim_next(lease_seconds=LEASE_SECONDS)
+        running = await session.scalar(select(SyncJob.id).where(SyncJob.status == SyncJobStatus.RUNNING))
+        job = None if running else await jobs.claim_next(lease_seconds=LEASE_SECONDS)
+    # Report terminal failures only after commit, even when there is no more work.
+    for _ in range(expired.failed_count):
+        print(json.dumps({"event": "sync_job", "result": "failed", "reason": "lease_expired"}), flush=True)
+    return job
 
 
 async def execute(job, deadline):
