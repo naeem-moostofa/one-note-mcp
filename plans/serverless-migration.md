@@ -1,6 +1,6 @@
 # OneNote MCP offline migration
 
-**Progress · 2026-12-28.** The app is offline. The Neon restore was verified,
+**Progress · 2026-12-29.** The app is offline. The Neon restore was verified,
 including the existing OCR data. A local encrypted backup was retained and the
 Railway Hobby subscription was cancelled. Keep account details, backup manifests
 and measurements from the live database outside this public repository.
@@ -8,7 +8,7 @@ and measurements from the live database outside this public repository.
 **Ready for review, no application deployment.** The [runbook](../infra/README.md)
 covers the staged plans, configuration and recovery. The restricted CLI identity
 can plan against the private, versioned and encrypted S3 state bucket in Ohio.
-The API-only plan proposed 14 additions. The full manual-sync plan proposed
+Before the IAM updates, the API-only plan proposed 14 additions. The full manual-sync plan proposed
 28 additions from the same empty state. Neither proposed changes or deletions.
 The login, state bucket and budget are managed outside this stack.
 
@@ -19,8 +19,14 @@ The login, state bucket and budget are managed outside this stack.
 | Schema and retained data | Rehearsed upgrade, downgrade and upgrade against a temporary PostgreSQL 18 restore. Existing data digests matched, and search and expansion worked across sessions. |
 | Worker | Disposable Postgres tests covered stale ownership, duplicate delivery, missed dispatch, throttle recovery, page resume, OCR reuse and incomplete listings. Graph and Vision were simulated. |
 
-**Next release gates.** Enroll MFA for the deployment user, verify the billing
-email recipient and review scoped provisioning permissions. Approve the API-only
+**AWS setup.** The deployment user has a passkey. AWS Budgets shows the email
+verified for the $1, $3 and $10 alerts. The [deployment policies](../infra/README.md#deployment-permissions)
+are configured. IAM simulation allowed updating the API function, denied its
+deletion and denied both actions on an unrelated function. Narrow the API
+Gateway permissions once AWS assigns an API ID.
+
+**Next release gates.** Refresh the deployment user's CLI login and review
+a new plan with the bounded roles and named artifact bucket. Approve the API-only
 release before changing the live schema, creating SSM parameters or applying any
 plan. Leave sync disabled until real OAuth, MCP, latency and cost checks pass.
 The new API can still refresh notebook names from Graph during live listing.

@@ -75,15 +75,39 @@ deletion of the lock only. AWS also attaches `IAMUserChangePassword` for the
 first login. Review workload permissions, costs and the plan before deployment.
 Keep secrets out of Terraform. AWS Billing manages the monthly budget separately.
 
+## Deployment permissions
+
+The account administrator manages two additional IAM policies outside the stack.
+The [workload grant](iam/OneNoteMCPDeployWorkload.json) and
+[runtime boundary](iam/OneNoteMCPRuntimeBoundary.json) are copies of the initial
+configuration. Replace `ACCOUNT_ID` with the verified account number before
+use. Keep the rendered copies outside the repo.
+
+* Create `OneNoteMCPRuntimeBoundary` as a managed policy. Terraform sets it as
+  the [permissions boundary](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html)
+  on the API, worker and schedule roles. Each role also needs its inline policy.
+  Only the API and worker can read their own respective SSM parameters.
+* Attach `OneNoteMCPDeployWorkload` to `onenote-mcp-deploy`. Role creation and
+  inline policy writes require the boundary. The user cannot edit the boundary,
+  pass arbitrary roles or directly read SSM secrets. Treat this identity as
+  trusted with application data because it can change the code Lambda runs.
+  It can replace build ZIPs but lacks permission to destroy the whole stack.
+* The initial grant assumes a dedicated Ohio account/region. Creating the API
+  requires the project name and tag. Its ID is unknown until creation, and
+  [API Gateway v2 child resources](https://docs.aws.amazon.com/apigateway/latest/developerguide/apigateway-tagging-supported-resources.html)
+  cannot rely on REST API tag inheritance. The initial grant can create and
+  read routes, integrations and stages across Ohio HTTP and WebSocket APIs.
+  **After the first API deployment**, have an administrator replace the first
+  wildcard in each `/apis/*` ARN with the assigned API ID, remove the API
+  creation and service-linked role creation grants, and rerun the plan.
+  Do this before adding other APIs to the region.
+
 ## Before applying the first plan
 
-1. Confirm MFA for the deployment user and check that AWS Budgets lists the email
-   as active. Review the permissions needed for the actual stage. The login
-   currently has state access only. Scope deployment to the project artifact
-   bucket, named Lambda functions, API Gateway, project logs and alarms, and
-   the specific execution roles. Restrict role creation and policy changes with
-   a permissions boundary, or have an administrator provision the roles.
-   Restrict PassRole by role and service. Manual sync also needs Scheduler and SQS.
+1. Check deployment user MFA, the [budget recipient status](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-email-recipients.html)
+   and the deployment policies above. Refresh the CLI session as the deployment
+   user and rerun the API plan. A successful plan cannot prove that every
+   write API call will be authorized.
 2. Check the pooled Neon endpoint without passing passwords on the command line.
    From `backend/`, pipe the selected project's `neon connection-string --pooled
    --ssl verify-full --project-id <id>` to `uv run --locked python -m scripts.check_neon`.

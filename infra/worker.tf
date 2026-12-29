@@ -22,8 +22,9 @@ resource "aws_scheduler_schedule_group" "sync" {
 }
 
 resource "aws_iam_role" "schedule" {
-  count = local.sync ? 1 : 0
-  name  = "${local.prefix}-schedule"
+  count                = local.sync ? 1 : 0
+  name                 = "${local.prefix}-schedule"
+  permissions_boundary = local.role_boundary
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{

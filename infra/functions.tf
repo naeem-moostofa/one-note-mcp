@@ -14,12 +14,14 @@ variable "api_snapstart" {
 }
 
 locals {
-  active         = var.stage != "bootstrap"
-  sync           = contains(["manual", "scheduled"], var.stage)
-  daily          = var.stage == "scheduled"
-  functions      = toset(local.sync ? ["api", "worker"] : local.active ? ["api"] : [])
-  region         = "us-east-2"
-  prefix         = "onenote-mcp"
+  active    = var.stage != "bootstrap"
+  sync      = contains(["manual", "scheduled"], var.stage)
+  daily     = var.stage == "scheduled"
+  functions = toset(local.sync ? ["api", "worker"] : local.active ? ["api"] : [])
+  region    = "us-east-2"
+  prefix    = "onenote-mcp"
+  # Provisioned separately by the account administrator. The deployer cannot edit it.
+  role_boundary  = "arn:aws:iam::${var.aws_account_id}:policy/OneNoteMCPRuntimeBoundary"
   worker_alias   = "arn:aws:lambda:${local.region}:${var.aws_account_id}:function:${local.prefix}-worker:live"
   schedule_role  = "arn:aws:iam::${var.aws_account_id}:role/${local.prefix}-schedule"
   schedule_group = "${local.prefix}-sync"
@@ -29,8 +31,8 @@ locals {
 # Dedicated artifact storage. The deployment identity's state access grants no
 # access here. Never publish ZIPs in the source repository.
 resource "aws_s3_bucket" "builds" {
-  count         = local.active ? 1 : 0
-  bucket_prefix = "onenote-mcp-builds-"
+  count  = local.active ? 1 : 0
+  bucket = "onenote-mcp-builds-${var.aws_account_id}-${local.region}"
 }
 
 resource "aws_s3_bucket_public_access_block" "builds" {
@@ -60,8 +62,9 @@ resource "aws_cloudwatch_log_group" "lambda" {
 }
 
 resource "aws_iam_role" "lambda" {
-  for_each = local.functions
-  name     = "${local.prefix}-${each.key}"
+  for_each             = local.functions
+  name                 = "${local.prefix}-${each.key}"
+  permissions_boundary = local.role_boundary
   assume_role_policy = jsonencode({
     Version   = "2012-10-17"
     Statement = [{ Effect = "Allow", Principal = { Service = "lambda.amazonaws.com" }, Action = "sts:AssumeRole" }]
