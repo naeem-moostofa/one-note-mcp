@@ -210,7 +210,7 @@ async def check_graph_limits():
     from app.core.exceptions import GraphDeferred
     from app.models import GraphBudget, MicrosoftConnection, User
     from app.repositories.graph_budget_repository import GraphBudgetRepository
-    from app.schemas import GraphBudgetState
+    from app.schemas import GraphBudgetState, GraphBudgetUpdate
     from app.services.graph_rate_limiter import (
         SharedGraphRateLimiter,
         _reserve,
@@ -256,6 +256,13 @@ async def check_graph_limits():
         assert _reserve(blocked, now) == now + minute
         assert blocked.starts == [now - hour, now]
 
+        # Neither kind of read should implicitly create a row.
+        async with AsyncSessionLocal.begin() as db:
+            budgets = GraphBudgetRepository(db)
+            assert await budgets.get_by_connection_id(1) is None
+            assert await budgets.get_by_connection_id(1, for_update=True) is None
+            assert await db.get(GraphBudget, 1) is None
+
         # Race independent sessions against a missing row. Only one may reserve.
         results = await asyncio.gather(
             *(SharedGraphRateLimiter().acquire(1) for _ in range(8)), return_exceptions=True
@@ -272,8 +279,10 @@ async def check_graph_limits():
     async with AsyncSessionLocal.begin() as waiter:
         pid = await waiter.scalar(select(func.pg_backend_pid()))
         async with AsyncSessionLocal.begin() as holder:
-            await GraphBudgetRepository(holder).lock(1)
-            pending = asyncio.create_task(GraphBudgetRepository(waiter).lock(1))
+            await GraphBudgetRepository(holder).get_by_connection_id(1, for_update=True)
+            pending = asyncio.create_task(
+                GraphBudgetRepository(waiter).get_by_connection_id(1, for_update=True)
+            )
             async with asyncio.timeout(5):
                 while not await holder.scalar(
                     text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))"), {"pid": pid}
@@ -294,7 +303,7 @@ async def check_graph_limits():
         assert until >= now + timedelta(seconds=300)
         respond.assert_called_once()
 
-    # A shorter concurrent cooldown cannot undo the first one. New API/worker
+    # A shorter cooldown cannot undo the first one. New API/worker
     # clients must see the deadline before issuing any HTTP request.
     assert await deferred(SharedGraphRateLimiter().throttle(1, 5)) == until
     for component in ("api", "worker"):
@@ -303,10 +312,27 @@ async def check_graph_limits():
                 with patch.object(graph._client, "get") as get:
                     assert await deferred(graph.get_notebooks("test", connection_key=1)) == until
                     get.assert_not_called()
+
+    # A throttle can be the first write. The longest deadline must survive racing writers.
+    async with AsyncSessionLocal() as db:
+        before = await db.scalar(select(func.clock_timestamp()))
+    deadlines = await asyncio.gather(
+        *(deferred(SharedGraphRateLimiter().throttle(2, seconds)) for seconds in (5, 0, 10, 15))
+    )
+    assert await deferred(SharedGraphRateLimiter().acquire(2)) == max(deadlines)
+    async with AsyncSessionLocal.begin() as db:
+        budgets = GraphBudgetRepository(db)
+        await budgets.create(2)  # A duplicate insert must preserve the cooldown.
+        state = await budgets.get_by_connection_id(2, for_update=True)
+        # A missing Retry-After defaults to 60 seconds, measured on the database clock.
+        assert before + minute <= deadlines[1] <= state.checked_at + minute
+        assert state.starts == [] and state.retry_at == max(deadlines)
+        await budgets.update(2, GraphBudgetUpdate(retry_at=before))
     await SharedGraphRateLimiter().acquire(2)
     async with AsyncSessionLocal() as db:
         assert len((await db.get(GraphBudget, 1)).starts) == 2
-        assert len((await db.get(GraphBudget, 2)).starts) == 1
+        state = await GraphBudgetRepository(db).get_by_connection_id(2)
+        assert len(state.starts) == 1 and state.retry_at == before
 
     # Race for the last slot at the actual default. Only the winner may send HTTP.
     async with AsyncSessionLocal.begin() as db:

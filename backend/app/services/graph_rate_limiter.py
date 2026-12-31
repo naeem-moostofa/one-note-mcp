@@ -9,7 +9,7 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.exceptions import GraphDeferred
 from app.repositories.graph_budget_repository import GraphBudgetRepository
-from app.schemas import GraphBudgetState
+from app.schemas import GraphBudgetResponse, GraphBudgetState, GraphBudgetUpdate
 
 _MINUTE = timedelta(minutes=1)
 _HOUR = timedelta(hours=1)
@@ -34,23 +34,38 @@ def _reserve(state: GraphBudgetState, now: datetime) -> datetime | None:
     return None
 
 
+async def _get_locked_budget(budgets: GraphBudgetRepository, connection_id: int) -> GraphBudgetResponse:
+    state = await budgets.get_by_connection_id(connection_id, for_update=True)
+    if state is None:
+        # Concurrent cold starts can both see a missing row. Always read the winner's state.
+        await budgets.create(connection_id)
+        state = await budgets.get_by_connection_id(connection_id, for_update=True)
+        if state is None:
+            raise RuntimeError("Graph budget unavailable after creation")
+    return state
+
+
 class SharedGraphRateLimiter:
     """Each attempt commits independently of the notebook transaction, before HTTP."""
 
     async def acquire(self, connection_id: int) -> None:
         async with AsyncSessionLocal.begin() as session:
             budgets = GraphBudgetRepository(session)
-            state = await budgets.lock(connection_id)
+            state = await _get_locked_budget(budgets, connection_id)
             retry_at = _reserve(state, state.checked_at)
             if retry_at is not None:
                 raise GraphDeferred(retry_at)
-            await budgets.save_starts(connection_id, state.starts)
+            await budgets.update(connection_id, GraphBudgetUpdate(starts=state.starts))
 
     async def throttle(self, connection_id: int, retry_after: float) -> None:
         async with AsyncSessionLocal.begin() as session:
-            retry_at = await GraphBudgetRepository(session).extend_cooldown(
-                connection_id, timedelta(seconds=retry_after or 60)
-            )
+            budgets = GraphBudgetRepository(session)
+            state = await _get_locked_budget(budgets, connection_id)
+            retry_at = state.checked_at + timedelta(seconds=retry_after or 60)
+            if state.retry_at is not None and state.retry_at >= retry_at:
+                retry_at = state.retry_at
+            else:
+                await budgets.update(connection_id, GraphBudgetUpdate(retry_at=retry_at))
         # Raise outside the transaction so the cooldown survives the deferral.
         raise GraphDeferred(retry_at)
 

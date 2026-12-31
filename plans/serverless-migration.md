@@ -297,12 +297,13 @@ no Graph quota. No Redis service or periodic cleanup job is required.
 
 - The [Graph client](../backend/app/clients/graph_client.py) asks for a slot
   before every HTTP attempt, including retries and subsequent pages.
-- The [limiter](../backend/app/services/graph_rate_limiter.py) checks rolling
-  limits of 100 starts per minute and 400 per hour. The
-  [repository](../backend/app/repositories/graph_budget_repository.py) locks
-  the row, reads the database clock and saves the updated timestamps in one
-  short transaction. The lock is released before HTTP. Failed attempts still
-  count. A crash before sending can cost one unused slot.
+- The [limiter](../backend/app/services/graph_rate_limiter.py) opens a short
+  transaction and asks the [repository](../backend/app/repositories/graph_budget_repository.py)
+  to read the connection's budget with `FOR UPDATE`. If the row is missing,
+  the limiter creates it and rereads it under lock. Using the database clock,
+  the limiter checks rolling limits of 100 starts per minute and 400 per hour.
+  It saves the new start and commits before HTTP, releasing the lock. Failed
+  attempts still count. A crash before sending can cost one unused slot.
 - Graph 429 and 503 responses extend the shared cooldown using the numeric
   `Retry-After` delay, defaulting to 60 seconds on Lambda. A shorter cooldown
   cannot replace a longer one. The REST API returns 429 with a retry delay.

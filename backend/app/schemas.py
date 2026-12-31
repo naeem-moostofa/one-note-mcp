@@ -432,8 +432,13 @@ class GraphBudgetState(BaseModel):
     retry_at: datetime | None = None
 
 
-class LockedGraphBudget(GraphBudgetState):
+class GraphBudgetResponse(GraphBudgetState):
     checked_at: datetime
+
+
+class GraphBudgetUpdate(BaseModel):
+    starts: list[datetime] = Field(default_factory=list)
+    retry_at: datetime | None = None
 
 
 class GraphNotebook(BaseModel):
