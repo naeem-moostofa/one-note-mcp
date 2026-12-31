@@ -15,8 +15,40 @@ managed separately. This stack creates a separate private artifact bucket.
 | `scheduled` | Same as manual with discovery enabled daily at 07:00 UTC |
 
 **Stages describe the entire environment.** Moving backwards may destroy resources.
-Use a previous published alias version to roll back code. Never apply bootstrap
-to an existing deployment. SnapStart is off unless `api_snapstart` is explicitly enabled.
+Keep the current stage for [code rollbacks](#roll-back-a-lambda-release). Never apply
+bootstrap to an existing deployment. SnapStart is off unless `api_snapstart` is explicitly enabled.
+
+## Roll back a Lambda release
+
+Terraform owns both `live` aliases. By default each follows its function's newest
+published version. A console-only rollback can be reversed by the next apply.
+Record the desired versions in the tracked [releases.tf](releases.tf) file so
+other checkouts and future plans retain them.
+
+1. Pause releases. Record the current stage, live versions and configuration.
+   Use `aws lambda get-alias --function-name onenote-mcp-api --name live --query FunctionVersion --profile onenote-mcp --region us-east-2`
+   and repeat for the worker if deployed. Use `list-versions-by-function` and
+   release records to identify a known-good version of each affected function.
+   Each function has its own version numbers.
+2. Verify compatibility with the live schema, SSM configuration and queued
+   jobs. Pause triggers and let in-flight work settle if the worker is affected.
+   An alias switch does not stop existing invocations or undo writes.
+3. Edit the `release_versions` default in `releases.tf` and commit the change.
+   For example, `default = { api = "12" }` keeps the API on version 12 while
+   the worker follows new publishes. Preserve any other pins. Use the updated
+   revision for every plan. A one-off CLI flag or an ignored local file will
+   not carry over to another checkout.
+4. Run `./infra/plan.ps1 -Stage <current-stage>` with the deployed build and
+   settings. Terraform reads each pinned version and checks its sync flags
+   and worker alias. Reject unexpected publishes, replacements, deletions or
+   changes to other aliases. Apply the reviewed rollback at the same stage.
+   If an emergency console switch already moved the alias, expect no alias diff.
+5. Read back the aliases, smoke-test the affected paths and replan. Confirm
+   there is no move back to the faulty version. Keep the pins until a fixed
+   release has been reviewed. New versions can still publish while pinned.
+   To promote, change the pin to a specific verified version or remove that
+   key to resume following the newest publication. Verify the resulting plan
+   and live versions again. An empty map resumes automatic promotion for both.
 
 ## Local checks
 

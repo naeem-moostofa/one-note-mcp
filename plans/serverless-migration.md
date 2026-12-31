@@ -347,5 +347,7 @@ Pages edited during downtime and previous failures may legitimately need OCR.
 
 Verify the results, worker retries and actual spend. Enable daily discovery only
 when requested. If problems arise, disable triggers, stop writes, preserve the
-current database and revert the Lambda alias. Restore a backup into a separate
+current database and [pin the affected live aliases in Terraform](../infra/README.md#roll-back-a-lambda-release).
+Keep the deployment stage unchanged and verify that another plan preserves
+the rollback. Restore a backup into a separate
 database for recovery if needed. Do not overwrite newer notes with the initial dump.

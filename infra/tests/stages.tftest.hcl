@@ -11,9 +11,10 @@ mock_provider "aws" {
 }
 
 variables {
-  aws_account_id = "123456789012"
-  stage          = "api"
-  alert_email    = "test@example.invalid"
+  release_versions = {}
+  aws_account_id   = "123456789012"
+  stage            = "api"
+  alert_email      = "test@example.invalid"
 }
 
 run "delivery_test_only" {

@@ -143,10 +143,12 @@ resource "aws_lambda_function" "app" {
 }
 
 resource "aws_lambda_alias" "live" {
-  for_each         = local.functions
-  name             = "live"
-  function_name    = aws_lambda_function.app[each.key].function_name
-  function_version = aws_lambda_function.app[each.key].version
+  for_each      = local.functions
+  name          = "live"
+  function_name = aws_lambda_function.app[each.key].function_name
+  function_version = contains(keys(var.release_versions), each.key) ? (
+    data.aws_lambda_function.pinned[each.key].version
+  ) : aws_lambda_function.app[each.key].version
 }
 
 resource "aws_cloudwatch_metric_alarm" "errors" {
