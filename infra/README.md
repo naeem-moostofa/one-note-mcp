@@ -184,11 +184,15 @@ aws logs put-log-events @argsAWS --log-events (ConvertTo-Json -InputObject @($ev
    From `backend/`, pipe the selected project's `neon connection-string --pooled
    --ssl verify-full --project-id <id>` to `uv run --locked python -m scripts.check_neon`.
    Verify the database and project separately before any schema change.
-3. At release time back up the database and use the direct host with
-   `POSTGRES_TLS=true` and `POSTGRES_POOLED=false` to run `uv run alembic upgrade head`
-   once. Both packages require revision `8bf54e9cd261`, even for API-only live
-   Graph listing. It renames the Microsoft connection columns on `sync_jobs`
-   and `graph_budgets`. Stop older readers and writers before upgrading.
+3. Before upgrading or downgrading across revision `ca37d084e12b`, pause new
+   syncs and let the current worker finish outstanding jobs. Stop readers and
+   writers and back up the database. The migration refuses to convert nonempty
+   `sync_ocr_cache` or `sync_ocr_checkpoints` tables because the old schema
+   lacks page IDs. If blocked, resume the current worker to finish the jobs.
+   Use the direct host with `POSTGRES_TLS=true` and `POSTGRES_POOLED=false` to
+   run `uv run alembic upgrade head` once. Verify revision `ca37d084e12b`.
+   The previous revision `8bf54e9cd261` renamed the Microsoft connection
+   columns on `sync_jobs` and `graph_budgets`.
    A rollback to code expecting `connection_id` also requires stopping both
    packages and reverting the rename to `9a5d1718e652` before resuming traffic.
    Never run migrations on Lambda startup.
@@ -228,7 +232,9 @@ against a 14-minute Lambda limit. Every checkpoint verifies its generation.
 One-time schedules handle deferred work and crash recovery. A watchdog can
 wake an idle database once after work finishes. Completed section IDs and page
 source times survive a yield. An incomplete section restarts its listing.
-Each job caches successful OCR calls by image digest until terminal cleanup.
+Each OCR result commits independently under the job ID, OneNote page ID and
+image digest. A retry can reuse it. The transaction saving the completed page
+deletes its checkpoints. Terminal job cleanup removes any remaining results.
 Vision can still repeat a call if the worker dies before the result commits.
 After 100 generations the worker stops yielding and fails the job for review.
 

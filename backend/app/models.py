@@ -187,10 +187,11 @@ SYNC_JOB_ACTIVE_NOTEBOOK_WHERE = "status IN ('PENDING', 'RUNNING') AND notebook_
 SYNC_JOB_ACTIVE_DISCOVERY_WHERE = "status IN ('PENDING', 'RUNNING') AND notebook_id IS NULL"
 
 
-class SyncOCRCache(Base):
-    __tablename__ = "sync_ocr_cache"
+class SyncOCRCheckpoint(Base):
+    __tablename__ = "sync_ocr_checkpoints"
 
     job_id = Column(Integer, ForeignKey("sync_jobs.id", ondelete="CASCADE"), primary_key=True)
+    page_id = Column(Integer, ForeignKey("pages.id", ondelete="CASCADE"), primary_key=True)
     digest = Column(String(64), primary_key=True)
     result = Column(SanitizedText, nullable=False)
 

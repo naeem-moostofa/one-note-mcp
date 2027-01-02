@@ -277,8 +277,10 @@ on the deployed path with the database asleep.
 ### 4. Run bounded sync jobs
 
 The [Lambda drain](../backend/sync/drain.py) checkpoints section IDs, completed
-page versions and successful per-image OCR results. It restarts listing the
-current section on resume rather than retaining an expiring Graph cursor.
+page versions and successful per-image OCR results. Each OCR checkpoint belongs
+to one job and OneNote page. Saving the complete page and removing its
+checkpoints happen in the same transaction. On resume the worker lists the
+current section again and reuses matching results for unfinished pages.
 The pending job itself records dispatch intent. The operating limits and
 remaining delivery risks are in the [worker runbook](../infra/README.md#worker-operations).
 
@@ -322,7 +324,7 @@ and throttling during the first deployed sync before tuning further.
 1. Claim a job with a lease generation. Require the same generation for all
    checkpoint and completion writes so a timed-out owner cannot overwrite a retry.
 2. Commit each batch with its cursor and source version. Track completed pages
-   and cache expensive OCR by content identity. On expired cursors, repeat discovery
+   and checkpoint OCR by job, page and image digest. On expired cursors, repeat discovery
    and skip unchanged completed pages. Delete stale records only after a complete scan.
 3. Stop before the invocation deadline. Commit progress, release the lease and
    schedule a continuation. A planned yield must not consume a failure attempt.

@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, Mock, patch
 async def check():
     from app.clients.graph_client import GraphClient
     from app.core.config import settings
-    from app.core.database import AsyncSessionLocal
+    from app.core.database import AsyncSessionLocal, engine
     from app.core.exceptions import GraphDeferred
     from app.models import (
         MicrosoftConnection,
@@ -29,8 +29,11 @@ async def check():
         Page,
         SyncJob,
         SyncJobStatus,
-        SyncOCRCache,
+        SyncOCRCheckpoint,
         User,
+    )
+    from app.repositories.sync_ocr_checkpoint_repository import (
+        SyncOCRCheckpointRepository,
     )
     from app.schemas import (
         GraphList,
@@ -38,10 +41,12 @@ async def check():
         GraphPageContent,
         GraphPageElement,
         GraphSection,
+        PageContentSyncResult,
     )
     from app.services.notebook_service import NotebookService
     from app.services.sync_dispatch import DispatchError
     from app.services.sync_service import SyncService
+    from app.utils.pdf_extract import PdfText
     from sqlalchemy import func, select, text, update
     from sync import drain
 
@@ -87,13 +92,6 @@ async def check():
         pass
     else:
         raise AssertionError("Stale owner succeeded")
-    with patch.object(drain, "get_ocr_client") as ocr:
-        ocr.return_value.run_ocr_async = AsyncMock(return_value="cached")
-        async with AsyncSessionLocal() as db:
-            row = await db.get(SyncJob, job.id)
-            for _ in range(2):
-                assert await drain.Checkpoint(db, job, row).run_ocr_async(b"png") == "cached"
-        assert ocr.return_value.run_ocr_async.await_count == 1
     await drain.finish(job, "yield")
 
     async def due():
@@ -109,6 +107,14 @@ async def check():
     content = GraphPageContent(
         elements=[GraphPageElement(kind="text", text="safe")], ink_strokes=[], has_handwriting=False
     )
+    with_pdf = GraphPageContent(
+        elements=[GraphPageElement(kind="pdf_attachment", resource_url="https://example.test/notes.pdf")],
+        ink_strokes=[],
+        has_handwriting=False,
+    )
+    # Both OneNote pages have identical composite bytes. Interrupt the second
+    # page after its composite and first PDF sheet have been checkpointed.
+    vision = AsyncMock(side_effect=["first page", "second page", "slide one", "slide two"])
     context = Mock()
     context.get_remaining_time_in_millis.return_value = 800000
     with (
@@ -116,10 +122,16 @@ async def check():
         patch.object(GraphClient, "get_sections", return_value=sections),
         patch.object(GraphClient, "get_pages", return_value=pages) as listing,
         patch.object(
-            GraphClient,
-            "get_page_content_with_ink",
-            side_effect=[content, GraphDeferred(modified + timedelta(seconds=90)), content],
+            GraphClient, "get_page_content_with_ink", side_effect=[content, with_pdf, with_pdf]
         ) as fetch,
+        patch.object(GraphClient, "get_page_image", return_value=b"pdf"),
+        patch("app.services.sync_service.composite_page", return_value=b"ink"),
+        patch("app.utils.pdf_extract.extract_pdf_text", return_value=PdfText(["", ""], [0, 1])),
+        patch(
+            "app.utils.pdf_extract.render_pdf_page",
+            side_effect=[b"one", GraphDeferred(modified + timedelta(seconds=90)), b"one", b"two"],
+        ),
+        patch.object(drain, "get_ocr_client", return_value=Mock(run_ocr_async=vision)),
         patch.object(drain, "schedule") as schedule,
     ):
         short = Mock()
@@ -133,6 +145,30 @@ async def check():
             assert (
                 await db.scalar(select(func.count(Page.id)).where(Page.source_modified_at.is_not(None))) == 1
             )
+            first, second = (await db.scalars(select(Page).order_by(Page.onenote_id))).all()
+            assert first.content == "safe\n\nfirst page" and second.content is None
+            saved = (await db.scalars(select(SyncOCRCheckpoint))).all()
+            assert {(r.page_id, r.result) for r in saved} == {
+                (second.id, "second page"), (second.id, "slide one")
+            }
+            assert vision.await_count == 3
+
+        # A stale worker fails the lease check just before commit. The page
+        # update and checkpoint deletion must roll back together.
+        async with drain.JobSession(engine, info={"job": old}) as db:
+            checkpoint = drain.Checkpoint(db, old, row)
+            service = SyncService(db, Mock(), Mock(), checkpoint=checkpoint)
+            try:
+                await service._apply_page_content_result(
+                    PageContentSyncResult(page_id=second.id, onenote_id="p2", content="stale"), modified
+                )
+            except drain.LostLease:
+                await db.rollback()
+            else:
+                raise AssertionError("Stale worker committed page cleanup")
+        async with AsyncSessionLocal() as db:
+            assert (await db.get(Page, second.id)).content is None
+            assert await db.scalar(select(func.count(SyncOCRCheckpoint.job_id))) == 2
         await due()
         await drain.drain({"action": "drain"}, context)
         assert all(c.kwargs["microsoft_connection_id"] == 1 for c in fetch.await_args_list)
@@ -142,7 +178,9 @@ async def check():
             assert row.status == SyncJobStatus.SUCCEEDED, row.last_error
             assert (await db.get(Notebook, 1)).sync_status == NotebookSyncStatus.FRESH
             assert await db.scalar(select(func.count(Page.id))) == 2
-            assert await db.scalar(select(func.count(SyncOCRCache.job_id))) == 0
+            assert (await db.get(Page, second.id)).content == "slide one\n\nslide two\n\nsecond page"
+            assert [c.args[0] for c in vision.await_args_list] == [b"ink", b"ink", b"one", b"two"]
+            assert await db.scalar(select(func.count(SyncOCRCheckpoint.job_id))) == 0
         # Unchanged notebook must not call OCR again.
         async with AsyncSessionLocal() as db:
             await NotebookService(db).start_notebook_sync(41, 1)
@@ -182,6 +220,15 @@ async def check():
         async with AsyncSessionLocal() as db:
             await NotebookService(db).start_notebook_sync(41, 1)
         orphan = await drain.claim()
+        # Two OneNote pages can contain byte-identical images. Cleaning up one
+        # must leave the other's result (including an empty OCR response) intact.
+        async with AsyncSessionLocal.begin() as db:
+            checkpoints = SyncOCRCheckpointRepository(db)
+            await checkpoints.create(orphan.id, first.id, "same", "text")
+            await checkpoints.create(orphan.id, second.id, "same", "")
+            await checkpoints.delete_by_job_and_page(orphan.id, first.id)
+            assert await checkpoints.get_result(orphan.id, first.id, "same") is None
+            assert await checkpoints.get_result(orphan.id, second.id, "same") == ""
         async with AsyncSessionLocal.begin() as db:
             await db.execute(
                 update(SyncJob)
@@ -195,6 +242,8 @@ async def check():
             assert await drain.claim() is None
             assert await drain.claim() is None
         output.assert_called_once()
+        async with AsyncSessionLocal() as db:
+            assert await db.scalar(select(func.count(SyncOCRCheckpoint.job_id))) == 0
         assert json.loads(output.call_args.args[0]) == {
             "event": "sync_job",
             "result": "failed",
@@ -415,6 +464,21 @@ async def check_connection_rename():
             await asyncio.to_thread(
                 subprocess.run, [sys.executable, "-m", "alembic", direction, revision], check=True
             )
+            if revision == "8bf54e9cd261":
+                # A legacy result cannot be attributed to a page. The failed
+                # migration must roll back the rename and preserve the text.
+                await db.execute("""
+                    INSERT INTO sync_ocr_cache (job_id, digest, result)
+                    SELECT id, 'legacy', 'saved' FROM sync_jobs
+                """)
+                blocked = await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, "-m", "alembic", "upgrade", "ca37d084e12b"],
+                    capture_output=True,
+                )
+                assert blocked.returncode != 0 and b"Finish outstanding OCR jobs" in blocked.stderr
+                assert await db.fetchval("SELECT result FROM sync_ocr_cache") == "saved"
+                await db.execute("DELETE FROM sync_ocr_cache WHERE digest = 'legacy'")
             row = await db.fetchrow(f"""
                 SELECT j.{column}, j.generation, b.retry_at - b.starts[1]
                 FROM sync_jobs j JOIN graph_budgets b USING ({column}) WHERE j.user_id = 41

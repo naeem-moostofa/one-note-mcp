@@ -34,7 +34,7 @@ async def check():
                     for i in range(3):
                         assert await conn.scalar(text("SELECT CAST(:value AS integer)"), {"value": i}) == i
                     rev = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-                    if rev not in ("f7b3d1e9a204", "9a5d1718e652", "8bf54e9cd261"):
+                    if rev not in ("f7b3d1e9a204", "9a5d1718e652", "8bf54e9cd261", "ca37d084e12b"):
                         raise ValueError("Unexpected schema revision")
                     active = await conn.scalar(
                         text("SELECT count(*) FROM sync_jobs WHERE status IN ('PENDING','RUNNING')")

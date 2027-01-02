@@ -2,7 +2,7 @@
 
 ## Database diagram
 
-All ten application tables after migration `8bf54e9cd261`. Start at `users`.
+All ten application tables after migration `ca37d084e12b`. Start at `users`.
 Follow `microsoft_connections` to see how notes get fetched, or
 `mcp_connections` to see who can read them.
 
@@ -17,7 +17,8 @@ erDiagram
     microsoft_connections ||--o{ sync_jobs : authenticates
     users ||--o{ sync_jobs : owns
     notebooks |o--o{ sync_jobs : "is synced by"
-    sync_jobs ||--o{ sync_ocr_cache : caches
+    sync_jobs ||--o{ sync_ocr_checkpoints : records
+    pages ||--o{ sync_ocr_checkpoints : "has unfinished OCR"
 
     users {
         int id PK
@@ -70,8 +71,9 @@ erDiagram
         enum status
         int[] completed_sections
     }
-    sync_ocr_cache {
+    sync_ocr_checkpoints {
         int job_id PK, FK
+        int page_id PK, FK
         string digest PK
         text result
     }
@@ -86,7 +88,7 @@ erDiagram
 **How to read it** — `PK` means primary key, `FK` foreign key and `UK`
 unique key. A circle means zero is allowed, a bar means one and a fork
 means many. The diagram shows all foreign keys and selected other fields.
-All ten foreign keys cascade on deletion.
+All eleven foreign keys cascade on deletion.
 
 - A job always belongs to one user and one Microsoft connection. A discovery
   job lists notebooks, so only a content job points to a specific notebook.
@@ -113,7 +115,7 @@ users 41  Naeem
 ├── microsoft_connections 52  Linked Microsoft account (at most one per user)
 │   ├── graph_budgets 52       One shared budget, created on first use
 │   └── sync_jobs 80           Sync notebook 7, with progress saved for retries
-│       └── sync_ocr_cache     OCR results for this job
+│       └── sync_ocr_checkpoints  Temporary OCR for page 30 of job 80
 │
 ├── mcp_connections 63         Codex token for notebook 7
 ├── mcp_connections 64         Claude token for notebooks 7 and 8
@@ -153,6 +155,13 @@ commits before sending the request. A live notebook listing uses the same
 budget. If Microsoft asks the worker to wait, the listing observes that
 cooldown too. A separate budget row keeps this frequent write off the
 Microsoft credentials row.
+
+**A sync pauses halfway through an attached PDF.** OneNote page 30 contains
+a scanned PDF with 100 sheets. If job 80 pauses after 60, the worker can reuse
+those 60 OCR results by matching the job, OneNote page and image digest. Once
+it assembles the full text, one transaction saves `pages.content`, marks the
+page fresh and removes its checkpoints. If the transaction fails, the
+checkpoints survive for the next attempt.
 
 **You revoke Codex.** The app sets `revoked_at` on token 63. Claude keeps
 access, sync continues, and no pages need to be copied or deleted.

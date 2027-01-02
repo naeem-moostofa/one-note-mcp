@@ -1,6 +1,8 @@
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from functools import partial
 from typing import TYPE_CHECKING, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,14 +36,18 @@ from app.schemas import (
     SectionSyncPlan,
 )
 
+RunOCR = Callable[[bytes], Awaitable[str]]
+
 if TYPE_CHECKING:
     class OCRClient(Protocol):
         async def run_ocr_async(self, image_bytes: bytes) -> str: ...
 
-    class SectionCheckpoint(Protocol):
+    class SyncCheckpoint(Protocol):
         done: set[int]
         latest: datetime | None
 
+        async def run_ocr_async(self, page_id: int, image_bytes: bytes) -> str: ...
+        async def clear_page_ocr(self, page_id: int) -> None: ...
         async def finish_section(self, section_id: int, modified: datetime | None) -> None: ...
 
 
@@ -82,7 +88,7 @@ class SyncService:
         force: bool = False,
         page_worker_concurrency: int = settings.SYNC_PAGE_WORKER_CONCURRENCY,
         *,
-        checkpoint: "SectionCheckpoint | None" = None,
+        checkpoint: "SyncCheckpoint | None" = None,
     ) -> None:
         self._session = session
         self.checkpoint = checkpoint
@@ -585,6 +591,11 @@ class SyncService:
             result.sync_status.value,
         )
 
+    def _ocr_for_page(self, page_id: int) -> RunOCR | None:
+        if self.checkpoint is not None:
+            return partial(self.checkpoint.run_ocr_async, page_id)
+        return self._ocr_client.run_ocr_async if self._ocr_client is not None else None
+
     async def _build_page_content_result(
         self,
         page: PageResponse,
@@ -625,10 +636,11 @@ class SyncService:
                 composite_page, page_content.elements, image_bytes_map, page_content.ink_strokes
             )
 
+            run_ocr = self._ocr_for_page(page.id)
             ocr_text = ""
             if composite_bytes is not None:
-                if self._ocr_client is not None:
-                    ocr_text = await self._ocr_client.run_ocr_async(composite_bytes)
+                if run_ocr is not None:
+                    ocr_text = await run_ocr(composite_bytes)
                     logger.info("        Composite OCR: %d chars", len(ocr_text))
                 else:
                     logger.info("        Composite built but OCR client not loaded — skipping")
@@ -638,6 +650,7 @@ class SyncService:
             pdf_texts = await self._extract_pdf_attachments(
                 pdf_elements,
                 access_token,
+                run_ocr=run_ocr,
                 microsoft_connection_id=microsoft_connection_id,
             )
 
@@ -697,6 +710,7 @@ class SyncService:
         pdf_elements: list[GraphPageElement],
         access_token: str,
         *,
+        run_ocr: RunOCR | None,
         microsoft_connection_id: int,
     ) -> list[str]:
         """Fetch each PDF printout's source file **once** and extract its text locally.
@@ -731,7 +745,7 @@ class SyncService:
             )
 
             ocr_by_index: dict[int, str] = {}
-            if self._ocr_client is not None:
+            if run_ocr is not None:
                 for index in extraction.ocr_page_indices:
                     # Rendered here rather than up front so only one page image is ever live.
                     png_bytes = await asyncio.to_thread(
@@ -740,7 +754,7 @@ class SyncService:
                         index,
                         render_dpi=settings.SYNC_PDF_RENDER_DPI,
                     )
-                    ocr_by_index[index] = await self._ocr_client.run_ocr_async(png_bytes)
+                    ocr_by_index[index] = await run_ocr(png_bytes)
                     del png_bytes
             elif extraction.ocr_page_indices:
                 logger.info(
@@ -776,6 +790,8 @@ class SyncService:
                     sync_status=PageSyncStatus.FRESH,
                 ),
             )
+            if self.checkpoint is not None:
+                await self.checkpoint.clear_page_ocr(result.page_id)
         else:
             if result.error_message:
                 logger.warning(
