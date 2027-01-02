@@ -1,7 +1,6 @@
 """One bounded Lambda invocation. Postgres owns work, leases and progress."""
 
 import asyncio
-import hashlib
 import json
 import os
 from datetime import UTC, datetime, timedelta
@@ -24,7 +23,6 @@ from app.models import (
 )
 from app.repositories.notebook_repository import NotebookRepository
 from app.repositories.sync_job_repository import SyncJobRepository
-from app.repositories.sync_ocr_checkpoint_repository import SyncOCRCheckpointRepository
 from app.schemas import NotebookUpdate, SyncJobResponse
 from app.services.graph_rate_limiter import create_graph_client
 from app.services.sync_service import SyncService, _build_fresh_notebook_update
@@ -64,10 +62,9 @@ class JobSession(AsyncSession):
 
 
 class Checkpoint:
-    def __init__(self, session, job, row, deadline=None):
+    def __init__(self, session, job, row):
         self.session = session
         self.job = job
-        self.deadline = deadline
         self.done = set(row.completed_sections)
         self.latest = row.latest_modified
 
@@ -85,25 +82,16 @@ class Checkpoint:
         )
         await self.session.commit()
 
-    async def clear_page_ocr(self, page_id: int) -> None:
-        # Use the page writer's transaction. A failed page commit must keep its checkpoints.
-        await SyncOCRCheckpointRepository(self.session).delete_by_job_and_page(self.job.id, page_id)
 
-    async def run_ocr_async(self, page_id: int, image_bytes: bytes) -> str:
-        digest = hashlib.sha256(image_bytes).hexdigest()
-        async with AsyncSessionLocal() as session:
-            saved = await SyncOCRCheckpointRepository(session).get_result(self.job.id, page_id, digest)
-            if saved is not None:
-                return saved
-        # Avoid starting a blocking Vision call too near the cutoff to persist it.
-        if self.deadline is not None and self.deadline - asyncio.get_running_loop().time() < 70:
+class WorkerOCRClient:
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+
+    async def run_ocr_async(self, image_bytes: bytes) -> str:
+        # Leave time for the blocking Vision call and page commit.
+        if self.deadline - asyncio.get_running_loop().time() < 70:
             raise GraphDeferred(datetime.now(UTC))
-        result = await get_ocr_client().run_ocr_async(image_bytes)
-        # Persist each result independently so an interrupted page can reuse it on retry.
-        async with AsyncSessionLocal.begin() as session:
-            await fence(session, self.job)
-            await SyncOCRCheckpointRepository(session).create(self.job.id, page_id, digest, result)
-        return result
+        return await get_ocr_client().run_ocr_async(image_bytes)
 
 
 async def claim() -> SyncJobResponse | None:
@@ -117,9 +105,6 @@ async def claim() -> SyncJobResponse | None:
             await NotebookRepository(session).update_many(
                 expired.failed_notebook_ids, NotebookUpdate(sync_status=NotebookSyncStatus.FAILED)
             )
-        await SyncOCRCheckpointRepository(session).delete_by_job_statuses(
-            [SyncJobStatus.CANCELLED, SyncJobStatus.FAILED]
-        )
         running = await session.scalar(select(SyncJob.id).where(SyncJob.status == SyncJobStatus.RUNNING))
         job = None if running else await jobs.claim_next(lease_seconds=LEASE_SECONDS)
     # Report terminal failures only after commit, even when there is no more work.
@@ -136,13 +121,13 @@ async def execute(job, deadline):
         row = await session.get(SyncJob, job.id)
         if row is None:
             raise LostLease
-        checkpoint = Checkpoint(session, job, row, deadline)
         service = SyncService(
             session,
             graph,
             get_msal_client(),
+            ocr_client=WorkerOCRClient(deadline),
             page_worker_concurrency=1,
-            checkpoint=checkpoint,
+            checkpoint=Checkpoint(session, job, row),
         )
         owner = await session.scalar(
             select(MicrosoftConnection.user_id).where(MicrosoftConnection.id == job.microsoft_connection_id)
@@ -207,7 +192,6 @@ async def finish(job, outcome, latest=None, delay=0, reason=""):
             if job.notebook_id:
                 await notebooks.update(job.notebook_id, NotebookUpdate(sync_status=NotebookSyncStatus.FAILED))
             outcome = "failed"
-        await SyncOCRCheckpointRepository(session).delete_by_job_id(job.id)
         return outcome
 
 
@@ -260,6 +244,14 @@ async def drain(event, context):
     if event["action"] == "discover":
         if os.environ.get("DISCOVERY_ENABLED") != "true":
             return {"status": "paused"}
+        # Piggyback on daily discovery, including days when no accounts need a sync.
+        now = datetime.now(UTC)
+        async with AsyncSessionLocal.begin() as session:
+            jobs = SyncJobRepository(session)
+            await jobs.delete_finished_before([SyncJobStatus.SUCCEEDED], now - timedelta(days=7))
+            await jobs.delete_finished_before(
+                [SyncJobStatus.FAILED, SyncJobStatus.CANCELLED], now - timedelta(days=30)
+            )
         await enqueue_jobs(None)
     count = 0
     while context.get_remaining_time_in_millis() > RESERVE_MS + 75_000 and count < 10:

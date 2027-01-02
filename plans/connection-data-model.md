@@ -2,7 +2,7 @@
 
 ## Database diagram
 
-All ten application tables after migration `ca37d084e12b`. Start at `users`.
+All nine application tables after migration `d40af8956b31`. Start at `users`.
 Follow `microsoft_connections` to see how notes get fetched, or
 `mcp_connections` to see who can read them.
 
@@ -17,8 +17,6 @@ erDiagram
     microsoft_connections ||--o{ sync_jobs : authenticates
     users ||--o{ sync_jobs : owns
     notebooks |o--o{ sync_jobs : "is synced by"
-    sync_jobs ||--o{ sync_ocr_checkpoints : records
-    pages ||--o{ sync_ocr_checkpoints : "has unfinished OCR"
 
     users {
         int id PK
@@ -55,6 +53,7 @@ erDiagram
         int section_id FK
         text onenote_id
         text content
+        timestamptz source_modified_at
         tsvector search_vector
     }
     graph_budgets {
@@ -70,12 +69,7 @@ erDiagram
         enum kind
         enum status
         int[] completed_sections
-    }
-    sync_ocr_checkpoints {
-        int job_id PK, FK
-        int page_id PK, FK
-        string digest PK
-        text result
+        timestamptz finished_at
     }
     oauth_login_flows {
         text state PK
@@ -88,7 +82,7 @@ erDiagram
 **How to read it** — `PK` means primary key, `FK` foreign key and `UK`
 unique key. A circle means zero is allowed, a bar means one and a fork
 means many. The diagram shows all foreign keys and selected other fields.
-All eleven foreign keys cascade on deletion.
+All nine foreign keys cascade on deletion.
 
 - A job always belongs to one user and one Microsoft connection. A discovery
   job lists notebooks, so only a content job points to a specific notebook.
@@ -115,7 +109,6 @@ users 41  Naeem
 ├── microsoft_connections 52  Linked Microsoft account (at most one per user)
 │   ├── graph_budgets 52       One shared budget, created on first use
 │   └── sync_jobs 80           Sync notebook 7, with progress saved for retries
-│       └── sync_ocr_checkpoints  Temporary OCR for page 30 of job 80
 │
 ├── mcp_connections 63         Codex token for notebook 7
 ├── mcp_connections 64         Claude token for notebooks 7 and 8
@@ -156,18 +149,22 @@ budget. If Microsoft asks the worker to wait, the listing observes that
 cooldown too. A separate budget row keeps this frequent write off the
 Microsoft credentials row.
 
-**A sync pauses halfway through an attached PDF.** OneNote page 30 contains
-a scanned PDF with 100 sheets. If job 80 pauses after 60, the worker can reuse
-those 60 OCR results by matching the job, OneNote page and image digest. Once
-it assembles the full text, one transaction saves `pages.content`, marks the
-page fresh and removes its checkpoints. If the transaction fails, the
-checkpoints survive for the next attempt.
+**A sync pauses halfway through an attached PDF.** Job 80 has already saved
+page 30 and is working on the next OneNote page. When the worker resumes,
+it skips page 30 if its source version is unchanged. It restarts the unfinished
+page, including any OCR calls for that page's PDF. Only the assembled text
+is saved in `pages.content`.
+
+**Daily cleanup runs.** The worker deletes successful jobs older than seven
+days and failed or cancelled jobs older than 30 days, measured from
+`finished_at`. It keeps queued and running jobs. Deleting a job leaves
+the notebooks and extracted text in place.
 
 **You revoke Codex.** The app sets `revoked_at` on token 63. Claude keeps
 access, sync continues, and no pages need to be copied or deleted.
 
 **You disconnect Microsoft.** The app deletes link 52. PostgreSQL removes
-its budget, jobs and their temporary OCR results. The user, stored notebooks,
+its budget and jobs. The user, stored notebooks,
 pages and MCP tokens remain. **An unrevoked token can still search previously
 synced notes.** Revoke client access separately if that is your goal.
 

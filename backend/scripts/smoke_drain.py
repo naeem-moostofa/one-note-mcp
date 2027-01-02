@@ -29,11 +29,7 @@ async def check():
         Page,
         SyncJob,
         SyncJobStatus,
-        SyncOCRCheckpoint,
         User,
-    )
-    from app.repositories.sync_ocr_checkpoint_repository import (
-        SyncOCRCheckpointRepository,
     )
     from app.schemas import (
         GraphList,
@@ -112,9 +108,11 @@ async def check():
         ink_strokes=[],
         has_handwriting=False,
     )
-    # Both OneNote pages have identical composite bytes. Interrupt the second
-    # page after its composite and first PDF sheet have been checkpointed.
-    vision = AsyncMock(side_effect=["first page", "second page", "slide one", "slide two"])
+    # Interrupt the second OneNote page halfway through its PDF. Only this
+    # unfinished page repeats OCR. The first page has already committed.
+    vision = AsyncMock(
+        side_effect=["first page", "second page", "slide one", "second page", "slide one", "slide two"]
+    )
     context = Mock()
     context.get_remaining_time_in_millis.return_value = 800000
     with (
@@ -138,7 +136,12 @@ async def check():
         short.get_remaining_time_in_millis.return_value = 20_000
         assert (await drain.drain({"action": "drain"}, short))["processed"] == 0
         assert schedule.called and not fetch.called
-        assert (await drain.drain({"action": "drain"}, context))["processed"] == 1
+        with patch("builtins.print") as output:
+            assert (await drain.drain({"action": "drain"}, context))["processed"] == 1
+        events = [json.loads(c.args[0]) for c in output.call_args_list]
+        timings = [e for e in events if e["event"] == "sync_page"]
+        assert [e["committed"] for e in timings] == [True, False]
+        assert all(set(e) == {"event", "committed", "duration_ms"} and e["duration_ms"] >= 0 for e in timings)
         async with AsyncSessionLocal() as db:
             row = await db.get(SyncJob, job.id)
             assert row.status == SyncJobStatus.PENDING and row.attempts == 1, row.last_error
@@ -147,14 +150,9 @@ async def check():
             )
             first, second = (await db.scalars(select(Page).order_by(Page.onenote_id))).all()
             assert first.content == "safe\n\nfirst page" and second.content is None
-            saved = (await db.scalars(select(SyncOCRCheckpoint))).all()
-            assert {(r.page_id, r.result) for r in saved} == {
-                (second.id, "second page"), (second.id, "slide one")
-            }
             assert vision.await_count == 3
 
-        # A stale worker fails the lease check just before commit. The page
-        # update and checkpoint deletion must roll back together.
+        # A stale worker cannot commit the unfinished page.
         async with drain.JobSession(engine, info={"job": old}) as db:
             checkpoint = drain.Checkpoint(db, old, row)
             service = SyncService(db, Mock(), Mock(), checkpoint=checkpoint)
@@ -165,10 +163,9 @@ async def check():
             except drain.LostLease:
                 await db.rollback()
             else:
-                raise AssertionError("Stale worker committed page cleanup")
+                raise AssertionError("Stale worker committed page content")
         async with AsyncSessionLocal() as db:
             assert (await db.get(Page, second.id)).content is None
-            assert await db.scalar(select(func.count(SyncOCRCheckpoint.job_id))) == 2
         await due()
         await drain.drain({"action": "drain"}, context)
         assert all(c.kwargs["microsoft_connection_id"] == 1 for c in fetch.await_args_list)
@@ -179,8 +176,9 @@ async def check():
             assert (await db.get(Notebook, 1)).sync_status == NotebookSyncStatus.FRESH
             assert await db.scalar(select(func.count(Page.id))) == 2
             assert (await db.get(Page, second.id)).content == "slide one\n\nslide two\n\nsecond page"
-            assert [c.args[0] for c in vision.await_args_list] == [b"ink", b"ink", b"one", b"two"]
-            assert await db.scalar(select(func.count(SyncOCRCheckpoint.job_id))) == 0
+            assert [c.args[0] for c in vision.await_args_list] == [
+                b"ink", b"ink", b"one", b"ink", b"one", b"two"
+            ]
         # Unchanged notebook must not call OCR again.
         async with AsyncSessionLocal() as db:
             await NotebookService(db).start_notebook_sync(41, 1)
@@ -220,15 +218,6 @@ async def check():
         async with AsyncSessionLocal() as db:
             await NotebookService(db).start_notebook_sync(41, 1)
         orphan = await drain.claim()
-        # Two OneNote pages can contain byte-identical images. Cleaning up one
-        # must leave the other's result (including an empty OCR response) intact.
-        async with AsyncSessionLocal.begin() as db:
-            checkpoints = SyncOCRCheckpointRepository(db)
-            await checkpoints.create(orphan.id, first.id, "same", "text")
-            await checkpoints.create(orphan.id, second.id, "same", "")
-            await checkpoints.delete_by_job_and_page(orphan.id, first.id)
-            assert await checkpoints.get_result(orphan.id, first.id, "same") is None
-            assert await checkpoints.get_result(orphan.id, second.id, "same") == ""
         async with AsyncSessionLocal.begin() as db:
             await db.execute(
                 update(SyncJob)
@@ -242,15 +231,57 @@ async def check():
             assert await drain.claim() is None
             assert await drain.claim() is None
         output.assert_called_once()
-        async with AsyncSessionLocal() as db:
-            assert await db.scalar(select(func.count(SyncOCRCheckpoint.job_id))) == 0
         assert json.loads(output.call_args.args[0]) == {
             "event": "sync_job",
             "result": "failed",
             "reason": "lease_expired",
         }
 
+    await check_retention()
     await check_graph_limits()
+
+
+async def check_retention():
+    from app.core.database import AsyncSessionLocal
+    from app.models import Page, SyncJob, SyncJobKind, SyncJobSource, SyncJobStatus
+    from sqlalchemy import select
+    from sync import drain
+
+    now = datetime.now(UTC)
+    # Old creation times must not cause recently finished jobs to expire.
+    cases = [
+        (SyncJobStatus.SUCCEEDED, 8), (SyncJobStatus.SUCCEEDED, 6),
+        (SyncJobStatus.FAILED, 31), (SyncJobStatus.FAILED, 29),
+        (SyncJobStatus.CANCELLED, 31), (SyncJobStatus.CANCELLED, 29),
+        (SyncJobStatus.PENDING, None), (SyncJobStatus.RUNNING, None),
+    ]
+    async with AsyncSessionLocal.begin() as db:
+        for i, (status, age) in enumerate(cases, 1):
+            discovery = status == SyncJobStatus.PENDING
+            db.add(SyncJob(
+                id=-i, user_id=41, microsoft_connection_id=1, source=SyncJobSource.AUTO,
+                kind=SyncJobKind.DISCOVERY if discovery else SyncJobKind.NOTEBOOK_CONTENT,
+                notebook_id=None if discovery else 1, status=status, created_at=now - timedelta(days=60),
+                finished_at=now - timedelta(days=age) if age else None,
+            ))
+
+    async def remaining():
+        async with AsyncSessionLocal() as db:
+            return set(await db.scalars(select(SyncJob.id).where(SyncJob.id < 0)))
+
+    # Leave no time for claims, so the test observes the discovery and cleanup step alone.
+    context = Mock()
+    context.get_remaining_time_in_millis.return_value = 20_000
+    with patch.object(drain, "schedule"), patch.dict(os.environ, DISCOVERY_ENABLED="false"):
+        assert await drain.drain({"action": "discover"}, context) == {"status": "paused"}
+        await drain.drain({"action": "drain"}, context)
+        assert len(await remaining()) == len(cases)
+        os.environ["DISCOVERY_ENABLED"] = "true"
+        for _ in range(2):
+            await drain.drain({"action": "discover"}, context)
+            assert await remaining() == {-2, -4, -6, -7, -8}
+    async with AsyncSessionLocal() as db:
+        assert await db.scalar(select(Page.content).where(Page.onenote_id == "p1")) == "safe\n\nfirst page"
 
 
 async def check_graph_limits():
@@ -432,8 +463,8 @@ async def check_graph_limits():
         sleep.assert_awaited_once_with(60)
 
 
-async def check_connection_rename():
-    """Exercise both directions with existing jobs and budgets on the disposable database."""
+async def check_lambda_migration():
+    """Exercise the single migration in both directions on existing notes and jobs."""
     import asyncpg
 
     db = await asyncpg.connect(
@@ -451,39 +482,33 @@ async def check_connection_rename():
                 VALUES (52, 41, 'fake', 'ACTIVE');
             INSERT INTO mcp_connections (id, user_id, token_hash, scope_all_notebooks)
                 VALUES (63, 41, 'fake', true);
-            INSERT INTO sync_jobs (kind, connection_id, user_id, source, generation)
+            INSERT INTO notebooks (id, user_id, onenote_id, display_name, sync_enabled)
+                VALUES (71, 41, 'nb', 'Notes', true);
+            INSERT INTO sections (id, notebook_id, onenote_id, display_name)
+                VALUES (81, 71, 'section', 'Lectures');
+            INSERT INTO pages (id, section_id, onenote_id, content, sync_status)
+                VALUES (91, 81, 'page', 'Existing OCR text', 'FRESH');
+            INSERT INTO sync_jobs (kind, connection_id, user_id, source, attempts)
                 VALUES ('DISCOVERY', 52, 41, 'AUTO', 3);
-            INSERT INTO graph_budgets (connection_id, starts, retry_at)
-                VALUES (52, ARRAY[now()], now() + interval '1 minute');
         """)
         for direction, revision, column in (
-            ("upgrade", "8bf54e9cd261", "microsoft_connection_id"),
-            ("downgrade", "9a5d1718e652", "connection_id"),
+            ("upgrade", "head", "microsoft_connection_id"),
+            ("downgrade", "f7b3d1e9a204", "connection_id"),
             ("upgrade", "head", "microsoft_connection_id"),
         ):
             await asyncio.to_thread(
                 subprocess.run, [sys.executable, "-m", "alembic", direction, revision], check=True
             )
-            if revision == "8bf54e9cd261":
-                # A legacy result cannot be attributed to a page. The failed
-                # migration must roll back the rename and preserve the text.
-                await db.execute("""
-                    INSERT INTO sync_ocr_cache (job_id, digest, result)
-                    SELECT id, 'legacy', 'saved' FROM sync_jobs
-                """)
-                blocked = await asyncio.to_thread(
-                    subprocess.run,
-                    [sys.executable, "-m", "alembic", "upgrade", "ca37d084e12b"],
-                    capture_output=True,
-                )
-                assert blocked.returncode != 0 and b"Finish outstanding OCR jobs" in blocked.stderr
-                assert await db.fetchval("SELECT result FROM sync_ocr_cache") == "saved"
-                await db.execute("DELETE FROM sync_ocr_cache WHERE digest = 'legacy'")
-            row = await db.fetchrow(f"""
-                SELECT j.{column}, j.generation, b.retry_at - b.starts[1]
-                FROM sync_jobs j JOIN graph_budgets b USING ({column}) WHERE j.user_id = 41
-            """)
-            assert tuple(row) == (52, 3, timedelta(minutes=1))
+            row = await db.fetchrow(f"SELECT {column}, attempts FROM sync_jobs WHERE user_id = 41")
+            assert tuple(row) == (52, 3)
+            assert await db.fetchval("SELECT content FROM pages WHERE id = 91") == "Existing OCR text"
+            assert await db.fetchval("SELECT to_regclass('sync_ocr_checkpoints')") is None
+            if direction == "upgrade":
+                assert await db.fetchval("SELECT generation FROM sync_jobs") == 0
+                assert await db.fetchval("SELECT source_modified_at FROM pages WHERE id = 91") is None
+                await db.execute("INSERT INTO graph_budgets (microsoft_connection_id) VALUES (52)")
+            else:
+                assert await db.fetchval("SELECT to_regclass('graph_budgets')") is None
             # The partial unique index must still reject a duplicate discovery job.
             duplicate = await db.fetchval(f"""
                 INSERT INTO sync_jobs (kind, {column}, user_id, source) VALUES ('DISCOVERY', 52, 41, 'AUTO')
@@ -547,9 +572,8 @@ def main():
         ctl = ["pg_ctl", "-D", data, "-w"]
         subprocess.run([*ctl, "-l", root / "log", "-o", f"-h 127.0.0.1 -p {port}", "start"], check=True)
         try:
-            for command in (["upgrade", "head"], ["downgrade", "f7b3d1e9a204"], ["upgrade", "9a5d1718e652"]):
-                subprocess.run([sys.executable, "-m", "alembic", *command], check=True)
-            asyncio.run(check_connection_rename())
+            subprocess.run([sys.executable, "-m", "alembic", "upgrade", "f7b3d1e9a204"], check=True)
+            asyncio.run(check_lambda_migration())
             os.environ["POSTGRES_POOLED"] = "true"
             asyncio.run(check())
         finally:

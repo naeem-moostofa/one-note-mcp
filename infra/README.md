@@ -184,18 +184,17 @@ aws logs put-log-events @argsAWS --log-events (ConvertTo-Json -InputObject @($ev
    From `backend/`, pipe the selected project's `neon connection-string --pooled
    --ssl verify-full --project-id <id>` to `uv run --locked python -m scripts.check_neon`.
    Verify the database and project separately before any schema change.
-3. Before upgrading or downgrading across revision `ca37d084e12b`, pause new
-   syncs and let the current worker finish outstanding jobs. Stop readers and
-   writers and back up the database. The migration refuses to convert nonempty
-   `sync_ocr_cache` or `sync_ocr_checkpoints` tables because the old schema
-   lacks page IDs. If blocked, resume the current worker to finish the jobs.
-   Use the direct host with `POSTGRES_TLS=true` and `POSTGRES_POOLED=false` to
-   run `uv run alembic upgrade head` once. Verify revision `ca37d084e12b`.
-   The previous revision `8bf54e9cd261` renamed the Microsoft connection
-   columns on `sync_jobs` and `graph_budgets`.
-   A rollback to code expecting `connection_id` also requires stopping both
-   packages and reverting the rename to `9a5d1718e652` before resuming traffic.
-   Never run migrations on Lambda startup.
+3. Stop readers and writers, back up the database, and confirm the current
+   revision is `f7b3d1e9a204`. Run `uv run alembic upgrade head` from `backend/`
+   with the direct host, `POSTGRES_TLS=true` and `POSTGRES_POOLED=false`.
+   Verify revision `d40af8956b31`. This single migration renames
+   `sync_jobs.connection_id`, adds sync progress fields and creates
+   `graph_budgets`. Never migrate on Lambda startup.
+   If a test database used an earlier draft, restore the pre-migration backup
+   or roll back with that draft's code first. Do not stamp over a different schema.
+   To return to pre-migration code, stop both packages and reconcile outstanding
+   jobs before downgrading to `f7b3d1e9a204`. This drops progress fields and rate
+   budgets while preserving page content and job history.
 4. Stage each config out of band in the same region as an SSM Standard
    SecureString with the default SSM key. Use separate least-privilege DB roles
    where possible and preserve the original Fernet key. Pass JSON to the AWS SDK
@@ -232,11 +231,17 @@ against a 14-minute Lambda limit. Every checkpoint verifies its generation.
 One-time schedules handle deferred work and crash recovery. A watchdog can
 wake an idle database once after work finishes. Completed section IDs and page
 source times survive a yield. An incomplete section restarts its listing.
-Each OCR result commits independently under the job ID, OneNote page ID and
-image digest. A retry can reuse it. The transaction saving the completed page
-deletes its checkpoints. Terminal job cleanup removes any remaining results.
-Vision can still repeat a call if the worker dies before the result commits.
+A page commit saves its full text and source version. An interrupted page
+restarts from scratch and may repeat paid OCR calls, including PDF sheets.
+Inspect the worker's `sync_page` events for `duration_ms` and `committed`.
+Repeated interruptions on long pages are a reason to revisit finer checkpoints.
 After 100 generations the worker stops yielding and fails the job for review.
+
+At 07:00 UTC the existing EventBridge Scheduler discovery event invokes the
+worker when daily sync is enabled. It first deletes rows in `sync_jobs`
+finished more than seven days ago for successes or 30 days ago for failures
+and cancellations. Active jobs and saved notes are unaffected. API-only and
+manual sync have no scheduled cleanup. No extra Lambda or schedule is needed.
 
 Inspect Lambda errors, the failed-event queue and structured `sync_job` results.
 The terminal failure alarm matches committed `sync_job` events with

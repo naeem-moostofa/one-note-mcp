@@ -12,9 +12,9 @@ Callers own the transaction boundary (commit/rollback) — these methods only st
 mirroring the other repositories.
 """
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,6 +39,11 @@ class SyncJobRepository:
     async def get_by_id(self, job_id: int) -> SyncJobResponse | None:
         row = await self.session.get(SyncJob, job_id)
         return SyncJobResponse.model_validate(row) if row else None
+
+    async def delete_finished_before(self, statuses: list[SyncJobStatus], cutoff: datetime) -> None:
+        await self.session.execute(
+            delete(SyncJob).where(SyncJob.status.in_(statuses), SyncJob.finished_at < cutoff)
+        )
 
     async def enqueue(
         self,

@@ -1,8 +1,8 @@
 import asyncio
+import json
 import logging
-from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from functools import partial
+from time import perf_counter
 from typing import TYPE_CHECKING, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,18 +36,14 @@ from app.schemas import (
     SectionSyncPlan,
 )
 
-RunOCR = Callable[[bytes], Awaitable[str]]
-
 if TYPE_CHECKING:
     class OCRClient(Protocol):
         async def run_ocr_async(self, image_bytes: bytes) -> str: ...
 
-    class SyncCheckpoint(Protocol):
+    class SectionCheckpoint(Protocol):
         done: set[int]
         latest: datetime | None
 
-        async def run_ocr_async(self, page_id: int, image_bytes: bytes) -> str: ...
-        async def clear_page_ocr(self, page_id: int) -> None: ...
         async def finish_section(self, section_id: int, modified: datetime | None) -> None: ...
 
 
@@ -88,7 +84,7 @@ class SyncService:
         force: bool = False,
         page_worker_concurrency: int = settings.SYNC_PAGE_WORKER_CONCURRENCY,
         *,
-        checkpoint: "SyncCheckpoint | None" = None,
+        checkpoint: "SectionCheckpoint | None" = None,
     ) -> None:
         self._session = session
         self.checkpoint = checkpoint
@@ -554,10 +550,22 @@ class SyncService:
         # Sequential: no tasks to leak after a job failure, and the AsyncSession stays single-flow.
         if self._page_worker_concurrency <= 1:
             for index, candidate in enumerate(candidates, start=1):
-                result = await self._build_page_content_result(
-                    candidate.page, access_token, microsoft_connection_id=microsoft_connection_id,
-                )
-                await self._apply_page_content_result(result, candidate.source_modified_at)
+                started = perf_counter()
+                committed = False
+                try:
+                    result = await self._build_page_content_result(
+                        candidate.page, access_token, microsoft_connection_id=microsoft_connection_id,
+                    )
+                    await self._apply_page_content_result(result, candidate.source_modified_at)
+                    committed = result.sync_status == PageSyncStatus.FRESH
+                finally:
+                    if settings.LAMBDA_COMPONENT == "worker":
+                        # Include interrupted attempts without recording IDs, titles or note contents.
+                        print(json.dumps({
+                            "event": "sync_page",
+                            "committed": committed,
+                            "duration_ms": round((perf_counter() - started) * 1000),
+                        }), flush=True)
                 self._log_page_progress(index, len(candidates), result)
             return
 
@@ -590,11 +598,6 @@ class SyncService:
             result.title or result.onenote_id,
             result.sync_status.value,
         )
-
-    def _ocr_for_page(self, page_id: int) -> RunOCR | None:
-        if self.checkpoint is not None:
-            return partial(self.checkpoint.run_ocr_async, page_id)
-        return self._ocr_client.run_ocr_async if self._ocr_client is not None else None
 
     async def _build_page_content_result(
         self,
@@ -636,11 +639,10 @@ class SyncService:
                 composite_page, page_content.elements, image_bytes_map, page_content.ink_strokes
             )
 
-            run_ocr = self._ocr_for_page(page.id)
             ocr_text = ""
             if composite_bytes is not None:
-                if run_ocr is not None:
-                    ocr_text = await run_ocr(composite_bytes)
+                if self._ocr_client is not None:
+                    ocr_text = await self._ocr_client.run_ocr_async(composite_bytes)
                     logger.info("        Composite OCR: %d chars", len(ocr_text))
                 else:
                     logger.info("        Composite built but OCR client not loaded — skipping")
@@ -650,7 +652,6 @@ class SyncService:
             pdf_texts = await self._extract_pdf_attachments(
                 pdf_elements,
                 access_token,
-                run_ocr=run_ocr,
                 microsoft_connection_id=microsoft_connection_id,
             )
 
@@ -710,7 +711,6 @@ class SyncService:
         pdf_elements: list[GraphPageElement],
         access_token: str,
         *,
-        run_ocr: RunOCR | None,
         microsoft_connection_id: int,
     ) -> list[str]:
         """Fetch each PDF printout's source file **once** and extract its text locally.
@@ -745,7 +745,7 @@ class SyncService:
             )
 
             ocr_by_index: dict[int, str] = {}
-            if run_ocr is not None:
+            if self._ocr_client is not None:
                 for index in extraction.ocr_page_indices:
                     # Rendered here rather than up front so only one page image is ever live.
                     png_bytes = await asyncio.to_thread(
@@ -754,7 +754,7 @@ class SyncService:
                         index,
                         render_dpi=settings.SYNC_PDF_RENDER_DPI,
                     )
-                    ocr_by_index[index] = await run_ocr(png_bytes)
+                    ocr_by_index[index] = await self._ocr_client.run_ocr_async(png_bytes)
                     del png_bytes
             elif extraction.ocr_page_indices:
                 logger.info(
@@ -790,8 +790,6 @@ class SyncService:
                     sync_status=PageSyncStatus.FRESH,
                 ),
             )
-            if self.checkpoint is not None:
-                await self.checkpoint.clear_page_ocr(result.page_id)
         else:
             if result.error_message:
                 logger.warning(

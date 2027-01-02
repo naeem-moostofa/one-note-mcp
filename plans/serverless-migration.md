@@ -18,8 +18,8 @@ The login, state bucket and budget are managed outside this stack.
 | --- | --- |
 | Linux ARM64 packages | Both Python 3.12 ZIPs ran locally. Synthetic HTTP API v2 calls exercised auth, MCP, CORS, redirects and OAuth metadata. Worker smoke covered native PDF rendering and a paused drain. |
 | Neon | Read-only pooled TLS connections, prepared statements and transaction-local timeouts passed. No live migration was run. |
-| Schema and retained data | Rehearsed upgrade, downgrade and upgrade against a temporary PostgreSQL 18 restore. Existing data digests matched, and search and expansion worked across sessions. |
-| Worker | Disposable Postgres tests covered stale ownership, duplicate delivery, missed dispatch, throttle recovery, page resume, OCR reuse and incomplete listings. Graph and Vision were simulated. |
+| Schema and retained data | An earlier draft passed a migration rehearsal on a PostgreSQL 18 restore with matching data digests. The consolidated revision `d40af8956b31` passed upgrade, downgrade and re-upgrade on disposable PostgreSQL with seeded notes and jobs. |
+| Worker | Disposable Postgres tests covered stale ownership, duplicate delivery, missed dispatch, throttle recovery, page resume, job retention and incomplete listings. Graph and Vision were simulated. |
 | Alarm delivery | On 2026-12-29 a synthetic failed job entered a dedicated log group at 09:53:17 UTC. CloudWatch counted one failure, entered ALARM and delivered the matching SNS email to the inbox at 09:54:47 UTC. The test alarm, filter, log group and publisher permission were removed. The subscription remained confirmed. |
 
 **AWS setup.** The deployment user has a passkey. AWS Budgets shows the email
@@ -276,11 +276,18 @@ on the deployed path with the database asleep.
 
 ### 4. Run bounded sync jobs
 
-The [Lambda drain](../backend/sync/drain.py) checkpoints section IDs, completed
-page versions and successful per-image OCR results. Each OCR checkpoint belongs
-to one job and OneNote page. Saving the complete page and removing its
-checkpoints happen in the same transaction. On resume the worker lists the
-current section again and reuses matching results for unfinished pages.
+The [Lambda drain](../backend/sync/drain.py) saves completed section IDs
+and the source version of each completed OneNote page. On resume it lists
+the unfinished section again and skips unchanged completed pages. An
+interrupted page starts over, including any OCR of attached PDF sheets.
+Monitor `sync_page` durations and interruptions during the first deployed
+sync. Revisit per-image checkpoints if individual pages repeatedly exceed
+the worker budget or repeated OCR costs become significant.
+
+[Daily discovery](../infra/worker.tf) also removes successful jobs seven days
+after completion and failed or cancelled jobs after 30 days. Manual drains
+and API-only deployments do not trigger cleanup.
+
 The pending job itself records dispatch intent. The operating limits and
 remaining delivery risks are in the [worker runbook](../infra/README.md#worker-operations).
 
@@ -323,9 +330,8 @@ and throttling during the first deployed sync before tuning further.
 
 1. Claim a job with a lease generation. Require the same generation for all
    checkpoint and completion writes so a timed-out owner cannot overwrite a retry.
-2. Commit each batch with its cursor and source version. Track completed pages
-   and checkpoint OCR by job, page and image digest. On expired cursors, repeat discovery
-   and skip unchanged completed pages. Delete stale records only after a complete scan.
+2. Commit each completed page with its source version. Record a section only
+   after all of its pages finish. Delete stale records only after a complete scan.
 3. Stop before the invocation deadline. Commit progress, release the lease and
    schedule a continuation. A planned yield must not consume a failure attempt.
    Use [one-time schedules](https://docs.aws.amazon.com/lambda/latest/dg/with-eventbridge-scheduler.html)
