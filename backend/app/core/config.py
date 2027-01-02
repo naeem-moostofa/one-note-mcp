@@ -1,15 +1,24 @@
-from pydantic import computed_field
+import ssl
+
+import certifi
+from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import URL
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     POSTGRES_USER: str
     POSTGRES_PASSWORD: str
     POSTGRES_HOST: str = "127.0.0.1"
     POSTGRES_PORT: int = 5432
     POSTGRES_DB: str = "onenote_mcp"
+
+    POSTGRES_TLS: bool = False
+    POSTGRES_POOLED: bool = False
+    LAMBDA_COMPONENT: str = ""
+    SYNC_WORKER_ALIAS: str = ""
 
     TOKEN_ENCRYPTION_KEY: str
     APP_SESSION_SECRET: str
@@ -19,7 +28,7 @@ class Settings(BaseSettings):
     MICROSOFT_REDIRECT_URI: str
     MICROSOFT_SCOPES: str
     FRONTEND_ORIGIN: str
-    GOOGLE_CLOUD_VISION_API_KEY: str
+    GOOGLE_CLOUD_VISION_API_KEY: str = ""
     MCP_SERVER_URL: str
 
     # WorkOS AuthKit — fronts the MCP server with OAuth 2.1 for web connectors
@@ -30,15 +39,11 @@ class Settings(BaseSettings):
     WORKOS_CLIENT_ID: str = ""
     WORKOS_AUTHKIT_DOMAIN: str = ""     # issuer; JWKS + AS metadata discovered from here
     SYNC_PAGE_WORKER_CONCURRENCY: int = 3
-    SYNC_GRAPH_CONCURRENCY: int = 5
-    # OneNote per-app-per-user request limits; graph_client enforces these per Microsoft
-    # connection. The documented maxima are 120/min and 400/hr, but the per-image `$value`
-    # route throttles below those, so the per-minute knob is set under the documented max
-    # to stop 429s clustering at the window edge. Tuning direction is *down*, never up.
-    SYNC_GRAPH_RATE_PER_MINUTE: int = 90
-    SYNC_GRAPH_RATE_PER_HOUR: int = 400
-    SYNC_GRAPH_BUDGET_IDLE_EVICT_S: float = 30 * 60
-    SYNC_GRAPH_BUDGET_EVICT_INTERVAL_S: float = 60
+    SYNC_GRAPH_CONCURRENCY: PositiveInt = 5
+    # OneNote allows 120/min and 400/hour per app and user. Keep headroom because
+    # image downloads have returned 429s below the published minute limit.
+    SYNC_GRAPH_RATE_PER_MINUTE: PositiveInt = 100
+    SYNC_GRAPH_RATE_PER_HOUR: PositiveInt = 400
     SYNC_VISION_CONCURRENCY: int = 10
 
     # PDF file-printout extraction (see plans/attachment-fetch-optimization.md). A PDF printout's
@@ -65,12 +70,18 @@ class Settings(BaseSettings):
     SYNC_JOB_RETRY_CAP_S: float = 900.0        # backoff ceiling
     SYNC_REAPER_INTERVAL_S: float = 60.0       # how often the worker sweeps for expired-lease orphans
 
-    @computed_field
+    def postgres_connect_args(self) -> dict:
+        if not self.POSTGRES_TLS:
+            return {}
+        # asyncpg's string verify-full mode expects ~/.postgresql/root.crt.
+        # Lambda has no user profile. Use the packaged CA bundle and verify hostname.
+        return {"ssl": ssl.create_default_context(cafile=certifi.where()), "timeout": 8}
+
     @property
-    def database_url(self) -> str:
-        return (
-            f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
-            f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+    def database_url(self) -> URL:
+        return URL.create(
+            "postgresql+asyncpg", username=self.POSTGRES_USER, password=self.POSTGRES_PASSWORD,
+            host=self.POSTGRES_HOST, port=self.POSTGRES_PORT, database=self.POSTGRES_DB,
         )
 
 

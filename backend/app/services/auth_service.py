@@ -26,7 +26,7 @@ class AuthService:
     def __init__(self, session: AsyncSession, msal_client: MSALClient) -> None:
         self._msal_client = msal_client
         self._user_repo = UserRepository(session)
-        self._connection_repo = MicrosoftConnectionRepository(session)
+        self._microsoft_connection_repo = MicrosoftConnectionRepository(session)
         self._login_flow_repo = OAuthLoginFlowRepository(session)
 
     def begin_login(self) -> MSALAuthCodeFlow:
@@ -74,11 +74,11 @@ class AuthService:
             display_name=claims.name or "",
         ))
 
-        await self._connection_repo.upsert(user.id, MicrosoftConnectionCreate(
+        await self._microsoft_connection_repo.upsert(user.id, MicrosoftConnectionCreate(
             encrypted_msal_token_cache=encrypt(token_result.serialized_cache),
         ))
 
         return user
 
     async def disconnect(self, user_id: int) -> None:
-        await self._connection_repo.delete_by_user_id(user_id)
+        await self._microsoft_connection_repo.delete_by_user_id(user_id)

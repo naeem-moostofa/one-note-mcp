@@ -2,3 +2,14 @@
 .env*
 __pycache__*
 .venv/
+
+# Terraform local state, variable values and saved plans
+.terraform/
+infra/dist/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+*.tfplan
+crash.log
+crash.*.log

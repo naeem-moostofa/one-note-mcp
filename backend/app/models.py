@@ -161,6 +161,7 @@ class Page(Base):
     onenote_id = Column(String, nullable=False)
     title = Column(SanitizedText, nullable=True)
     content = Column(SanitizedText, nullable=True)
+    source_modified_at = Column(DateTime(timezone=True), nullable=True)
     search_vector = Column(TSVECTOR, Computed("to_tsvector('english', coalesce(content, ''))", persisted=True))
     sync_status = Column(
         SAEnum(PageSyncStatus, name="page_sync_status"),
@@ -186,20 +187,32 @@ SYNC_JOB_ACTIVE_NOTEBOOK_WHERE = "status IN ('PENDING', 'RUNNING') AND notebook_
 SYNC_JOB_ACTIVE_DISCOVERY_WHERE = "status IN ('PENDING', 'RUNNING') AND notebook_id IS NULL"
 
 
+class GraphBudget(Base):
+    __tablename__ = "graph_budgets"
+
+    microsoft_connection_id = Column(
+        Integer, ForeignKey("microsoft_connections.id", ondelete="CASCADE"), primary_key=True
+    )
+    starts = Column(ARRAY(DateTime(timezone=True)), nullable=False, server_default=text("'{}'"))
+    retry_at = Column(DateTime(timezone=True), nullable=True)
+
+
 class SyncJob(Base):
     """Durable unit of sync work drained by the single worker process (Phase 2).
 
-    Every sync entry point (UI, cron, CLI) is a producer that enqueues a row here; exactly one
-    worker claims and runs them, so the in-process Graph rate limiter governs one executor. The
+    Every sync entry point (UI, cron, CLI) is a producer that enqueues a row here. The
+    Lambda worker and live notebook listings share a GraphBudget per Microsoft connection. The
     two partial unique indexes enforce "at most one active job" per notebook (for content jobs)
-    and per connection (for discovery jobs), making enqueue idempotent under spam-clicks and
+    and per Microsoft connection (for discovery jobs), making enqueue idempotent under spam-clicks and
     overlapping cron runs. See plans/sync-rate-limit-fix-plan.md."""
 
     __tablename__ = "sync_jobs"
 
     id = Column(Integer, primary_key=True)
     kind = Column(SAEnum(SyncJobKind, name="sync_job_kind"), nullable=False)
-    connection_id = Column(Integer, ForeignKey("microsoft_connections.id", ondelete="CASCADE"), nullable=False)
+    microsoft_connection_id = Column(
+        Integer, ForeignKey("microsoft_connections.id", ondelete="CASCADE"), nullable=False
+    )
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     # null for discovery jobs; cascades so deleting a notebook clears its queued/running jobs.
     notebook_id = Column(Integer, ForeignKey("notebooks.id", ondelete="CASCADE"), nullable=True)
@@ -210,6 +223,9 @@ class SyncJob(Base):
     )
     source = Column(SAEnum(SyncJobSource, name="sync_job_source"), nullable=False)
     priority = Column(Integer, nullable=False, server_default=text("0"))  # higher first; manual > auto
+    completed_sections = Column(ARRAY(Integer), nullable=False, server_default=text("'{}'"))
+    latest_modified = Column(DateTime(timezone=True))
+    generation = Column(Integer, nullable=False, server_default=text("0"))
     attempts = Column(Integer, nullable=False, server_default=text("0"))
     max_attempts = Column(Integer, nullable=False, server_default=text("5"))
     next_run_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -232,7 +248,7 @@ class SyncJob(Base):
         ),
         Index(
             "uq_sync_jobs_active_discovery",
-            "connection_id",
+            "microsoft_connection_id",
             "kind",
             unique=True,
             postgresql_where=text(SYNC_JOB_ACTIVE_DISCOVERY_WHERE),

@@ -21,9 +21,9 @@ from __future__ import annotations
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.clients.graph_client import GraphClient
 from app.clients.msal_client import get_msal_client
 from app.schemas import NotebookSummary
+from app.services.graph_rate_limiter import create_graph_client
 from app.services.notebook_service import NotebookService
 from app.services.sync_service import SyncService
 
@@ -34,11 +34,8 @@ async def list_notebooks_live(user_id: int, session: AsyncSession) -> list[Noteb
     Raises `ConflictError` if the Microsoft connection is missing or expired — the same
     error, with the same message, that the web refresh endpoint raises.
     """
-    # A throwaway client rather than the one the routers share on app.state: this path
-    # makes a single Graph call, so the split rate-limit budget doesn't matter yet —
-    # revisit with plans/per-user-rate-limit-rework.md. `async with` is required:
-    # GraphClient owns an httpx.AsyncClient, and dropping one unclosed leaks its pool.
-    async with GraphClient() as graph_client:
+    # The short-lived MCP client shares its rate budget with the web API and worker.
+    async with create_graph_client() as graph_client:
         sync_service = SyncService(session, graph_client, get_msal_client())
         await sync_service.refresh_notebook_list(user_id)
 

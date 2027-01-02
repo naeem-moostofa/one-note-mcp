@@ -12,9 +12,9 @@ Callers own the transaction boundary (commit/rollback) — these methods only st
 mirroring the other repositories.
 """
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,11 +40,16 @@ class SyncJobRepository:
         row = await self.session.get(SyncJob, job_id)
         return SyncJobResponse.model_validate(row) if row else None
 
+    async def delete_finished_before(self, statuses: list[SyncJobStatus], cutoff: datetime) -> None:
+        await self.session.execute(
+            delete(SyncJob).where(SyncJob.status.in_(statuses), SyncJob.finished_at < cutoff)
+        )
+
     async def enqueue(
         self,
         *,
         kind: SyncJobKind,
-        connection_id: int,
+        microsoft_connection_id: int,
         user_id: int,
         source: SyncJobSource,
         notebook_id: int | None = None,
@@ -56,10 +61,10 @@ class SyncJobRepository:
         Returns the created job, or None when an active duplicate already existed — that return
         value is the dedup signal (spam-clicked syncs / overlapping cron runs collapse to one job).
         The conflict arbiter is chosen by kind: content jobs dedup per notebook, discovery jobs
-        per connection (their notebook_id is NULL, so the per-notebook index never applies)."""
+        per Microsoft connection (their notebook_id is NULL, so the per-notebook index never applies)."""
         if kind == SyncJobKind.DISCOVERY:
             conflict_kwargs = {
-                "index_elements": ["connection_id", "kind"],
+                "index_elements": ["microsoft_connection_id", "kind"],
                 "index_where": text(SYNC_JOB_ACTIVE_DISCOVERY_WHERE),
             }
         else:
@@ -72,7 +77,7 @@ class SyncJobRepository:
             pg_insert(SyncJob)
             .values(
                 kind=kind,
-                connection_id=connection_id,
+                microsoft_connection_id=microsoft_connection_id,
                 user_id=user_id,
                 notebook_id=notebook_id,
                 source=source,
@@ -109,6 +114,7 @@ class SyncJobRepository:
             .values(
                 status=SyncJobStatus.RUNNING,
                 attempts=SyncJob.attempts + 1,
+                generation=SyncJob.generation + 1,
                 started_at=func.now(),
                 lease_expires_at=func.now() + timedelta(seconds=lease_seconds),
             )
@@ -212,6 +218,7 @@ class SyncJobRepository:
         ).all()
 
         return ReapResult(
+            failed_count=len(failed_notebook_ids),
             requeued_ids=list(requeued_ids),
             failed_notebook_ids=[nid for nid in failed_notebook_ids if nid is not None],
         )

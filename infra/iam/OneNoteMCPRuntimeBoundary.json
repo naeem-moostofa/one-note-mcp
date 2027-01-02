@@ -1,0 +1,100 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/aws/lambda/onenote-mcp-api:*",
+      "Condition": {
+        "ArnEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-api"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ssm:GetParameter",
+      "Resource": "arn:aws:ssm:us-east-2:ACCOUNT_ID:parameter/onenote-mcp/api",
+      "Condition": {
+        "ArnEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-api"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/aws/lambda/onenote-mcp-worker:*",
+      "Condition": {
+        "ArnEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-worker"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ssm:GetParameter",
+      "Resource": "arn:aws:ssm:us-east-2:ACCOUNT_ID:parameter/onenote-mcp/worker",
+      "Condition": {
+        "ArnEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-worker"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "lambda:InvokeFunction",
+      "Resource": "arn:aws:lambda:us-east-2:ACCOUNT_ID:function:onenote-mcp-worker:live",
+      "Condition": {
+        "ArnEquals": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-api",
+            "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-schedule"
+          ]
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "scheduler:CreateSchedule",
+      "Resource": "arn:aws:scheduler:us-east-2:ACCOUNT_ID:schedule/onenote-mcp-sync/wake-*",
+      "Condition": {
+        "ArnEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-worker"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-schedule",
+      "Condition": {
+        "ArnEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-worker"
+        },
+        "StringEquals": {
+          "iam:PassedToService": "scheduler.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "sqs:SendMessage",
+      "Resource": "arn:aws:sqs:us-east-2:ACCOUNT_ID:onenote-mcp-failed",
+      "Condition": {
+        "ArnEquals": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-worker",
+            "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-schedule"
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -134,7 +134,7 @@ async def scoped(user_id: int):
                 await session.scalar(select(User.walkthrough_completed).where(User.id == user_id))
             )
         return ResolvedMCPConnection(
-            connection_id=0, user_id=user_id, allowed_notebook_ids=[], walkthrough_completed=completed
+            mcp_connection_id=0, user_id=user_id, allowed_notebook_ids=[], walkthrough_completed=completed
         )
 
     holder = {"scope": await _fresh()}

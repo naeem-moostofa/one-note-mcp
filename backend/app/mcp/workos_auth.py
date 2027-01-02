@@ -27,7 +27,7 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.mcp.auth import (
     _CLAIM_ALLOWED_NOTEBOOK_IDS,
-    _CLAIM_CONNECTION_ID,
+    _CLAIM_MCP_CONNECTION_ID,
     _CLAIM_WALKTHROUGH_COMPLETED,
     MCPConnectionTokenVerifier,
 )
@@ -70,7 +70,7 @@ class OneNoteAuthKitProvider(AuthKitProvider):
             client_id=str(scope.user_id),
             scopes=[],  # notebook scope lives in claims, not OAuth scopes
             claims={
-                _CLAIM_CONNECTION_ID: scope.connection_id,
+                _CLAIM_MCP_CONNECTION_ID: scope.mcp_connection_id,
                 _CLAIM_ALLOWED_NOTEBOOK_IDS: scope.allowed_notebook_ids,
                 _CLAIM_WALKTHROUGH_COMPLETED: scope.walkthrough_completed,
             },

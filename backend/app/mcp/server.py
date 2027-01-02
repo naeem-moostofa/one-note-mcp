@@ -41,4 +41,6 @@ mcp.add_middleware(WalkthroughGate())
 # above. Must come after `mcp` is defined and before `mcp_app` is built.
 from app.mcp import tools  # noqa: F401,E402
 
-mcp_app = mcp.http_app(path="/")
+# Consecutive requests can land on different instances. These tools only need
+# request/response JSON, so the gateway need not hold an SSE stream open.
+mcp_app = mcp.http_app(path="/", stateless_http=True, json_response=True)

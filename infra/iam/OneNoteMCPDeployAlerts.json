@@ -1,0 +1,83 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "sns:CreateTopic",
+        "sns:GetTopicAttributes",
+        "sns:SetTopicAttributes",
+        "sns:TagResource",
+        "sns:ListTagsForResource",
+        "sns:ListSubscriptionsByTopic",
+        "sns:GetSubscriptionAttributes"
+      ],
+      "Resource": "arn:aws:sns:us-east-2:ACCOUNT_ID:onenote-mcp-alerts"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "sns:Subscribe",
+      "Resource": "arn:aws:sns:us-east-2:ACCOUNT_ID:onenote-mcp-alerts",
+      "Condition": {
+        "StringEquals": {
+          "sns:Protocol": "email",
+          "sns:Endpoint": "ALERT_EMAIL"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "cloudwatch:PutMetricAlarm",
+        "cloudwatch:DescribeAlarms",
+        "cloudwatch:ListTagsForResource",
+        "cloudwatch:TagResource"
+      ],
+      "Resource": [
+        "arn:aws:cloudwatch:us-east-2:ACCOUNT_ID:alarm:onenote-mcp-sync-failed",
+        "arn:aws:cloudwatch:us-east-2:ACCOUNT_ID:alarm:onenote-mcp-delivery-test"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "cloudwatch:DeleteAlarms",
+      "Resource": "arn:aws:cloudwatch:us-east-2:ACCOUNT_ID:alarm:onenote-mcp-delivery-test"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "logs:PutMetricFilter",
+        "logs:DescribeMetricFilters"
+      ],
+      "Resource": [
+        "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/onenote-mcp/delivery-test",
+        "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/onenote-mcp/delivery-test:*",
+        "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/aws/lambda/onenote-mcp-worker",
+        "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/aws/lambda/onenote-mcp-worker:*"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:PutRetentionPolicy",
+        "logs:ListTagsForResource",
+        "logs:TagResource",
+        "logs:DeleteMetricFilter",
+        "logs:DeleteLogGroup"
+      ],
+      "Resource": [
+        "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/onenote-mcp/delivery-test",
+        "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/onenote-mcp/delivery-test:*"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/onenote-mcp/delivery-test:log-stream:synthetic"
+    }
+  ]
+}

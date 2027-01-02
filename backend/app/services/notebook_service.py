@@ -11,6 +11,7 @@ from app.models import (
     SyncJobKind,
     SyncJobSource,
 )
+from app.services.sync_dispatch import require_worker, wake_worker
 from app.repositories.microsoft_connection_repository import MicrosoftConnectionRepository
 from app.repositories.notebook_repository import NotebookRepository
 from app.repositories.sync_job_repository import SyncJobRepository
@@ -32,7 +33,7 @@ class NotebookService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
         self._notebook_repo = NotebookRepository(session)
-        self._connection_repo = MicrosoftConnectionRepository(session)
+        self._microsoft_connection_repo = MicrosoftConnectionRepository(session)
         self._sync_job_repo = SyncJobRepository(session)
 
     @staticmethod
@@ -85,6 +86,8 @@ class NotebookService:
         routers still call those directly. Failures are collected per notebook so one bad
         id doesn't sink the batch, matching how onenote_expand_snippets reports partial
         failure. Returning the full list saves the follow-up list call."""
+        if enabled:
+            require_worker()
         errors: list[str] = []
         for notebook_id in notebook_ids:
             try:
@@ -136,13 +139,14 @@ class NotebookService:
         if not notebook.sync_enabled:
             raise ConflictError("Enable sync before syncing this notebook")
 
-        connection = await self._connection_repo.get_by_user_id(user_id)
-        if connection is None or connection.status != MicrosoftConnectionStatus.ACTIVE:
+        microsoft_connection = await self._microsoft_connection_repo.get_by_user_id(user_id)
+        if microsoft_connection is None or microsoft_connection.status != MicrosoftConnectionStatus.ACTIVE:
             raise ConflictError("No active Microsoft connection — connect your account first")
 
+        require_worker()
         job = await self._sync_job_repo.enqueue(
             kind=SyncJobKind.NOTEBOOK_CONTENT,
-            connection_id=connection.id,
+            microsoft_connection_id=microsoft_connection.id,
             user_id=user_id,
             notebook_id=notebook_id,
             source=SyncJobSource.MANUAL,
@@ -150,4 +154,5 @@ class NotebookService:
         )
         await self._notebook_repo.update(notebook_id, NotebookUpdate(sync_status=NotebookSyncStatus.SYNCING))
         await self._session.commit()
+        await wake_worker()  # also repair a missed dispatch on an idempotent retry
         return job is not None

@@ -33,11 +33,11 @@ from bs4 import BeautifulSoup
 
 OUT_DIR = Path(__file__).parent / "_probe_out"
 
-from app.clients.graph_client import GraphClient
 from app.clients.msal_client import get_msal_client
 from app.core.database import AsyncSessionLocal
 from app.core.encryption import decrypt
 from app.repositories.microsoft_connection_repository import MicrosoftConnectionRepository
+from app.services.graph_rate_limiter import create_graph_client
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("probe")
@@ -167,8 +167,8 @@ async def main() -> None:
     # minutes and Postgres would drop an idle connection held open across it. The response objects
     # are detached pydantic models, safe to use after close.
     async with AsyncSessionLocal() as session:
-        connections = await MicrosoftConnectionRepository(session).get_all_active()
-    if not connections:
+        microsoft_connections = await MicrosoftConnectionRepository(session).get_all_active()
+    if not microsoft_connections:
         logger.error("No active Microsoft connections found — connect an account first.")
         return
 
@@ -179,32 +179,42 @@ async def main() -> None:
     attachment_objects_seen = 0
     extractions: list[dict] = []  # {notebook, attachment, result|error}
 
-    async with GraphClient() as graph:
-            for connection in connections:
+    async with create_graph_client() as graph:
+            for microsoft_connection in microsoft_connections:
                 try:
-                    token_result = msal_client.acquire_token_silent(decrypt(connection.encrypted_msal_token_cache))
+                    token_result = msal_client.acquire_token_silent(
+                        decrypt(microsoft_connection.encrypted_msal_token_cache)
+                    )
                 except Exception as error:  # re-auth needed / bad cache — skip this connection
-                    logger.warning("Skipping connection %s (token error: %s)", connection.id, error)
+                    logger.warning("Skipping connection %s (token error: %s)", microsoft_connection.id, error)
                     continue
                 access_token = token_result.access_token
-                connection_key = connection.id
+                microsoft_connection_id = microsoft_connection.id
 
-                notebooks = await graph.get_notebooks(access_token, connection_key=connection_key)
+                notebooks = await graph.get_notebooks(
+                    access_token, microsoft_connection_id=microsoft_connection_id
+                )
                 for notebook in notebooks.items:
                     if name_filters and not any(f in notebook.display_name.lower() for f in name_filters):
                         continue
                     logger.info("Notebook: %s", notebook.display_name)
 
-                    sections = await graph.get_sections(access_token, notebook.id, connection_key=connection_key)
+                    sections = await graph.get_sections(
+                        access_token, notebook.id, microsoft_connection_id=microsoft_connection_id
+                    )
                     for section in sections.items:
-                        pages = await graph.get_pages(access_token, section.id, connection_key=connection_key)
+                        pages = await graph.get_pages(
+                            access_token, section.id, microsoft_connection_id=microsoft_connection_id
+                        )
                         for page in pages.items:
                             if pages_fetched >= args.max_pages:
                                 logger.info("Reached --max-pages=%d; stopping.", args.max_pages)
                                 _report(printout_examples, attachment_objects_seen, pages_fetched, extractions)
                                 return
 
-                            html = await graph.get_page_content(access_token, page.id, connection_key=connection_key)
+                            html = await graph.get_page_content(
+                                access_token, page.id, microsoft_connection_id=microsoft_connection_id
+                            )
                             pages_fetched += 1
                             summary = summarize_page_html(html)
                             attachment_objects_seen += len(summary["objects"])
@@ -241,7 +251,7 @@ async def main() -> None:
                                         pdf_bytes = await graph.get_page_image(
                                             access_token,
                                             obj["data_url"],
-                                            connection_key=connection_key,
+                                            microsoft_connection_id=microsoft_connection_id,
                                         )
                                         result = extract_pdf_text(pdf_bytes)
                                         extractions.append({"notebook": notebook.display_name, "attachment": attachment, "result": result})

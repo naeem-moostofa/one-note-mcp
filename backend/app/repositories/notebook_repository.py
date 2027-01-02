@@ -88,6 +88,8 @@ class NotebookRepository:
         )
 
     async def upsert_many(self, user_id: int, data: list[NotebookCreate]) -> list[NotebookResponse]:
+        if not data:
+            return []
         values = [{"user_id": user_id, **notebook.model_dump()} for notebook in data]
         insert_statement = pg_insert(Notebook).values(values)
         upsert_statement = insert_statement.on_conflict_do_update(

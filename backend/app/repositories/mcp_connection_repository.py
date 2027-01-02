@@ -9,8 +9,8 @@ class MCPConnectionRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def get_by_id(self, connection_id: int) -> MCPConnectionResponse | None:
-        row = await self.session.get(MCPConnection, connection_id)
+    async def get_by_id(self, mcp_connection_id: int) -> MCPConnectionResponse | None:
+        row = await self.session.get(MCPConnection, mcp_connection_id)
         return MCPConnectionResponse.model_validate(row) if row else None
 
     async def get_by_token_hash(self, token_hash: str) -> MCPConnectionResponse | None:
@@ -30,9 +30,9 @@ class MCPConnectionRepository:
         await self.session.refresh(connection)
         return MCPConnectionResponse.model_validate(connection)
 
-    async def update(self, connection_id: int, data: MCPConnectionUpdate) -> None:
+    async def update(self, mcp_connection_id: int, data: MCPConnectionUpdate) -> None:
         await self.session.execute(
             update(MCPConnection)
-            .where(MCPConnection.id == connection_id)
+            .where(MCPConnection.id == mcp_connection_id)
             .values(**data.model_dump(exclude_unset=True))
         )

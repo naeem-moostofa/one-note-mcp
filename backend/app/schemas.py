@@ -82,6 +82,7 @@ class PageResponse(BaseModel):
     title: Optional[str] = None
     content: Optional[str] = None
     sync_status: PageSyncStatus
+    source_modified_at: datetime | None = None
 
 
 class PageSearchResponse(BaseModel):
@@ -282,6 +283,7 @@ class NotebookUpdate(BaseModel):
 
 
 class PageUpdate(BaseModel):
+    source_modified_at: datetime | None = None
     title: Optional[str] = None
     content: Optional[str] = None
     sync_status: Optional[PageSyncStatus] = None
@@ -390,7 +392,7 @@ class ResolvedMCPConnection(BaseModel):
     `walkthrough_completed` rides along from the same `users` row the auth path
     already loads, so the walkthrough gate costs no extra query per tool call.
     """
-    connection_id: int
+    mcp_connection_id: int
     user_id: int
     allowed_notebook_ids: list[int]
     walkthrough_completed: bool = False
@@ -423,6 +425,20 @@ class MSALTokenResult(BaseModel):
 class MSALSilentTokenResult(BaseModel):
     access_token: str
     serialized_cache: str
+
+
+class GraphBudgetState(BaseModel):
+    starts: list[datetime] = Field(default_factory=list)
+    retry_at: datetime | None = None
+
+
+class GraphBudgetResponse(GraphBudgetState):
+    checked_at: datetime
+
+
+class GraphBudgetUpdate(BaseModel):
+    starts: list[datetime] = Field(default_factory=list)
+    retry_at: datetime | None = None
 
 
 class GraphNotebook(BaseModel):
@@ -488,6 +504,7 @@ class SectionPages(BaseModel):
 
 
 class PageContentSyncCandidate(BaseModel):
+    source_modified_at: datetime | None = None
     section_name: str
     page: PageResponse
 
@@ -514,12 +531,13 @@ class SyncJobResponse(BaseModel):
 
     id: int
     kind: SyncJobKind
-    connection_id: int
+    microsoft_connection_id: int
     user_id: int
     notebook_id: Optional[int] = None
     status: SyncJobStatus
     source: SyncJobSource
     priority: int
+    generation: int = 0
     attempts: int
     max_attempts: int
     next_run_at: datetime
@@ -532,5 +550,6 @@ class SyncJobResponse(BaseModel):
 
 class ReapResult(BaseModel):
     """Outcome of one reaper sweep over expired-lease orphan jobs."""
+    failed_count: int = 0  # Includes discovery jobs without a notebook ID.
     requeued_ids: list[int] = Field(default_factory=list)
     failed_notebook_ids: list[int] = Field(default_factory=list)  # notebooks to reconcile -> FAILED

@@ -93,6 +93,7 @@ async def _run(ids: dict[str, int]) -> None:
     _assert(scope is not None, "resolve_jwt_identity resolves a known user")
     assert scope is not None
     _assert(scope.user_id == user_id, "resolved scope carries the user id")
+    _assert(scope.mcp_connection_id == 0, "a web grant has no local MCP token row")
     _assert(scope.allowed_notebook_ids == [ids["enabled_notebook"]],
             "scope = sync-enabled notebooks only (disabled excluded)")
 

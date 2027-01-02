@@ -1,0 +1,274 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:PutRolePolicy"
+      ],
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-api",
+        "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-worker",
+        "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-schedule"
+      ],
+      "Condition": {
+        "ArnEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::ACCOUNT_ID:policy/OneNoteMCPRuntimeBoundary"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetRole",
+        "iam:GetRolePolicy",
+        "iam:ListRolePolicies",
+        "iam:ListAttachedRolePolicies",
+        "iam:ListRoleTags",
+        "iam:TagRole"
+      ],
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-api",
+        "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-worker",
+        "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-schedule"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": [
+        "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-api",
+        "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-worker"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": "lambda.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/onenote-mcp-schedule",
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": "scheduler.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "s3:CreateBucket",
+        "s3:ListBucket",
+        "s3:GetBucketLocation",
+        "s3:GetBucketAcl",
+        "s3:GetBucketCORS",
+        "s3:GetBucketPolicy",
+        "s3:GetBucketLogging",
+        "s3:GetBucketVersioning",
+        "s3:GetLifecycleConfiguration",
+        "s3:GetReplicationConfiguration",
+        "s3:GetBucketWebsite",
+        "s3:GetBucketRequestPayment",
+        "s3:GetBucketObjectLockConfiguration",
+        "s3:GetEncryptionConfiguration",
+        "s3:GetBucketTagging",
+        "s3:PutBucketTagging",
+        "s3:GetBucketPublicAccessBlock",
+        "s3:PutBucketPublicAccessBlock",
+        "s3:GetBucketAbac",
+        "s3:TagResource",
+        "s3:ListTagsForResource",
+        "s3:GetAccelerateConfiguration"
+      ],
+      "Resource": "arn:aws:s3:::onenote-mcp-builds-ACCOUNT_ID-us-east-2"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectTagging",
+        "s3:PutObject",
+        "s3:PutObjectTagging",
+        "s3:DeleteObject",
+        "s3:AbortMultipartUpload",
+        "s3:ListMultipartUploadParts"
+      ],
+      "Resource": [
+        "arn:aws:s3:::onenote-mcp-builds-ACCOUNT_ID-us-east-2/api/*.zip",
+        "arn:aws:s3:::onenote-mcp-builds-ACCOUNT_ID-us-east-2/worker/*.zip"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "lambda:CreateFunction",
+        "lambda:GetFunction",
+        "lambda:GetFunctionConfiguration",
+        "lambda:UpdateFunctionCode",
+        "lambda:UpdateFunctionConfiguration",
+        "lambda:PublishVersion",
+        "lambda:ListVersionsByFunction",
+        "lambda:GetFunctionCodeSigningConfig",
+        "lambda:GetFunctionConcurrency",
+        "lambda:GetPolicy",
+        "lambda:TagResource",
+        "lambda:ListTags",
+        "lambda:CreateAlias",
+        "lambda:GetAlias",
+        "lambda:UpdateAlias"
+      ],
+      "Resource": [
+        "arn:aws:lambda:us-east-2:ACCOUNT_ID:function:onenote-mcp-api",
+        "arn:aws:lambda:us-east-2:ACCOUNT_ID:function:onenote-mcp-api:*",
+        "arn:aws:lambda:us-east-2:ACCOUNT_ID:function:onenote-mcp-worker",
+        "arn:aws:lambda:us-east-2:ACCOUNT_ID:function:onenote-mcp-worker:*"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "lambda:AddPermission",
+      "Resource": "arn:aws:lambda:us-east-2:ACCOUNT_ID:function:onenote-mcp-api:live",
+      "Condition": {
+        "StringEquals": {
+          "lambda:Principal": "apigateway.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "lambda:GetFunctionEventInvokeConfig",
+        "lambda:PutFunctionEventInvokeConfig",
+        "lambda:UpdateFunctionEventInvokeConfig"
+      ],
+      "Resource": [
+        "arn:aws:lambda:us-east-2:ACCOUNT_ID:function:onenote-mcp-worker:live",
+        "arn:aws:lambda:us-east-2:ACCOUNT_ID:function:onenote-mcp-worker"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:PutRetentionPolicy",
+        "logs:ListTagsForResource",
+        "logs:TagResource",
+        "logs:ListTagsLogGroup",
+        "logs:TagLogGroup"
+      ],
+      "Resource": [
+        "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/aws/lambda/onenote-mcp-api",
+        "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/aws/lambda/onenote-mcp-api:*",
+        "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/aws/lambda/onenote-mcp-worker",
+        "arn:aws:logs:us-east-2:ACCOUNT_ID:log-group:/aws/lambda/onenote-mcp-worker:*"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "logs:DescribeLogGroups",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-2"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "cloudwatch:PutMetricAlarm",
+        "cloudwatch:DescribeAlarms",
+        "cloudwatch:TagResource",
+        "cloudwatch:ListTagsForResource"
+      ],
+      "Resource": [
+        "arn:aws:cloudwatch:us-east-2:ACCOUNT_ID:alarm:onenote-mcp-api-errors",
+        "arn:aws:cloudwatch:us-east-2:ACCOUNT_ID:alarm:onenote-mcp-worker-errors",
+        "arn:aws:cloudwatch:us-east-2:ACCOUNT_ID:alarm:onenote-mcp-dead-letters"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "sqs:GetQueueAttributes",
+        "sqs:GetQueueUrl",
+        "sqs:ListQueueTags",
+        "sqs:CreateQueue",
+        "sqs:SetQueueAttributes",
+        "sqs:TagQueue"
+      ],
+      "Resource": "arn:aws:sqs:us-east-2:ACCOUNT_ID:onenote-mcp-failed"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "scheduler:CreateScheduleGroup",
+        "scheduler:GetScheduleGroup",
+        "scheduler:ListTagsForResource",
+        "scheduler:TagResource"
+      ],
+      "Resource": "arn:aws:scheduler:us-east-2:ACCOUNT_ID:schedule-group/onenote-mcp-sync"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "scheduler:CreateSchedule",
+        "scheduler:GetSchedule",
+        "scheduler:UpdateSchedule"
+      ],
+      "Resource": "arn:aws:scheduler:us-east-2:ACCOUNT_ID:schedule/onenote-mcp-sync/daily-discovery"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "apigateway:POST",
+      "Resource": "arn:aws:apigateway:us-east-2::/apis",
+      "Condition": {
+        "StringEquals": {
+          "apigateway:Request/ApiName": "onenote-mcp",
+          "aws:RequestTag/Project": "OneNoteMCP"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "apigateway:GET",
+      "Resource": "arn:aws:apigateway:us-east-2::/apis/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "OneNoteMCP"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "apigateway:POST",
+      "Resource": [
+        "arn:aws:apigateway:us-east-2::/apis/*/integrations",
+        "arn:aws:apigateway:us-east-2::/apis/*/routes",
+        "arn:aws:apigateway:us-east-2::/apis/*/stages"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "apigateway:GET",
+      "Resource": [
+        "arn:aws:apigateway:us-east-2::/apis/*/integrations/*",
+        "arn:aws:apigateway:us-east-2::/apis/*/routes/*",
+        "arn:aws:apigateway:us-east-2::/apis/*/stages/$default"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:CreateServiceLinkedRole",
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/aws-service-role/ops.apigateway.amazonaws.com/AWSServiceRoleForAPIGateway",
+      "Condition": {
+        "StringEquals": {
+          "iam:AWSServiceName": "ops.apigateway.amazonaws.com"
+        }
+      }
+    }
+  ]
+}

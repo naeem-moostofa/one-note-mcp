@@ -15,6 +15,8 @@ class SectionRepository:
         return [SectionResponse.model_validate(row) for row in rows.all()]
 
     async def upsert_many(self, notebook_id: int, data: list[SectionCreate]) -> list[SectionResponse]:
+        if not data:
+            return []
         values = [{"notebook_id": notebook_id, **section.model_dump()} for section in data]
         insert_statement = pg_insert(Section).values(values)
         upsert_statement = insert_statement.on_conflict_do_update(

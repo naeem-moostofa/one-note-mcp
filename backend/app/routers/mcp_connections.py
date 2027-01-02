@@ -39,10 +39,10 @@ async def list_connections(
     return await service.list_for_user(user_id)
 
 
-@router.delete("/{connection_id}", status_code=204)
+@router.delete("/{mcp_connection_id}", status_code=204)
 async def revoke_connection(
-    connection_id: int,
+    mcp_connection_id: int,
     user_id: Annotated[int, Depends(get_current_user_id)],
     service: Annotated[MCPConnectionService, Depends(get_mcp_connection_service)],
 ) -> None:
-    await service.revoke(user_id, connection_id)
+    await service.revoke(user_id, mcp_connection_id)

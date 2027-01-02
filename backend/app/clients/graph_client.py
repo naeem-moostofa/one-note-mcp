@@ -2,33 +2,39 @@ import asyncio
 import email
 import io
 import logging
-import random
+import math
 import re
-import time
 import xml.etree.ElementTree as ET
-from collections import deque
-from typing import TypeAlias, TypeVar
+from typing import Protocol, TypeAlias, TypeVar
+from weakref import WeakValueDictionary
 
 import httpx
 from bs4 import BeautifulSoup, Tag
 from fastapi import Request
-from PIL import Image, ImageDraw
-from tenacity import RetryCallState, retry, retry_if_exception, stop_after_attempt, wait_random_exponential
+from tenacity import (
+    RetryCallState,
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_random_exponential,
+)
 
 from app.core.config import settings
 from app.core.exceptions import GraphAPIError
-from app.schemas import GraphList, GraphNotebook, GraphPage, GraphPageContent, GraphPageElement, GraphSection
+from app.schemas import (
+    GraphList,
+    GraphNotebook,
+    GraphPage,
+    GraphPageContent,
+    GraphPageElement,
+    GraphSection,
+)
 
 _BASE_URL = "https://graph.microsoft.com/v1.0"
 # Beta uses the same /me/onenote/ path as v1.0, just against the beta base URL
 _BETA_URL = "https://graph.microsoft.com/beta"
 _INK_NODE_COMMENT = "<!-- InkNode is not supported -->"
-# A throttle attempt now spends its wait inside the rate-limiter gate (acquire / wait_out_cooldown),
-# which does NOT consume a tenacity attempt — so an attempt is burned only by a genuine probe-429
-# (cooldown expired but OneNote still throttling). At the 60s cooldown cap that means ~15 probes can
-# ride out roughly 15 minutes of sustained server-side throttle before a call gives up; anything
-# longer falls through to the job-level retry (backoff up to 15 min × max_attempts). Cheap insurance
-# since waiting is free here — the goal is completion, not speed.
+# Local clients wait through throttling. Lambda clients defer on the first throttle.
 _MAX_RETRIES = 15
 _INKML_NS = "http://www.w3.org/2003/InkML"
 # 1 HiMetric = 0.01 mm; at 96 DPI: px = himetric * 96 / 2540.
@@ -44,226 +50,32 @@ _BASE_INK_STROKE_WIDTH = 4  # px at 1x scale
 # OneNote caps $top at 100; we page by $skip at this size. See _get_all.
 _GRAPH_LIST_PAGE_SIZE = 100
 
-_M = TypeVar("_M")
+_M = TypeVar("_M", GraphNotebook, GraphSection, GraphPage)
 
 InkPoint: TypeAlias = tuple[float, float]
 InkStroke: TypeAlias = list[InkPoint]
-GraphConnectionKey: TypeAlias = int
 
 logger = logging.getLogger(__name__)
 
 
 _RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
-# 429 (throttled) and 503 (overloaded) additionally trip a connection-wide cooldown that
-# pauses every in-flight + future request for that Microsoft account, not just the one that failed.
+# 429 and 503 pause subsequent attempts for the whole Microsoft connection.
 _THROTTLE_STATUS_CODES = {429, 503}
 
-# Adaptive cooldown. OneNote sends no Retry-After, so on a throttle we compute our own pause
-# and escalate it on consecutive throttles, decaying back after a quiet stretch.
-_COOLDOWN_BASE_S = 1.0
-_COOLDOWN_CAP_S = 60.0
-_COOLDOWN_JITTER_S = 1.0
-_COOLDOWN_MAX_LEVEL = 8
-_RETRY_AFTER_CAP_S = 120.0
-_THROTTLE_DECAY_S = 120.0
-
-class _GraphRateLimiter:
-    """Per-connection sliding-window rate limiter + adaptive throttle cooldown for OneNote/Graph.
-
-    Honors both documented OneNote limits at once (per-minute and per-hour) by keeping a log
-    of recent request timestamps and counting each window. A 429/503 sets a connection-local
-    ``_paused_until`` deadline that every request observes in ``acquire()``, so one throttle
-    backs off that Microsoft account rather than just the failing request. State is in-process,
-    so it is correct only while a single process makes Graph calls for a given connection (see
-    the rate-limit plan's deployment notes). The window/cooldown math lives in pure, lock-held
-    helpers (``_reserve``, ``_apply_throttle``) so it can be unit-tested with an injected clock
-    and no real sleeping.
-    """
-
-    def __init__(self, per_minute: int, per_hour: int, clock=time.monotonic) -> None:
-        self._per_minute = per_minute
-        self._per_hour = per_hour
-        self._clock = clock
-        self._request_times: deque[float] = deque()
-        self._paused_until = 0.0
-        self._throttle_level = 0
-        self._last_throttle_at = 0.0
-        self._lock = asyncio.Lock()
-        # Minimum gap between two releases. During a cooldown the rolling minute window drains
-        # to empty (no requests are recorded while paused), so without this every waiter would
-        # clear the window check at once on reopen and stampede the still-throttled service.
-        # Spacing releases at the per-minute rate turns that stampede into a ramp.
-        self._min_spacing = 60.0 / per_minute if per_minute > 0 else 0.0
-
-    def _reserve(self, now: float) -> float | None:
-        """Decide whether a request may go now. Caller must hold ``self._lock``.
-
-        Returns None and records the request when allowed, otherwise the number of seconds to
-        wait before re-checking."""
-        if now < self._paused_until:
-            return self._paused_until - now
-
-        # Forget the escalation once we've had a quiet stretch with no throttling.
-        if self._throttle_level and now - self._last_throttle_at > _THROTTLE_DECAY_S:
-            self._throttle_level = 0
-
-        hour_cutoff = now - 3600
-        while self._request_times and self._request_times[0] <= hour_cutoff:
-            self._request_times.popleft()
-
-        # Pace releases so a window emptied during a cooldown can't reopen as a burst. The most
-        # recent timestamp is the deque tail (eviction only trims the head), so the next request
-        # waits until one spacing interval after it.
-        if self._request_times:
-            earliest_next = self._request_times[-1] + self._min_spacing
-            if now < earliest_next:
-                return earliest_next - now
-
-        minute_cutoff = now - 60
-        count_minute = sum(1 for timestamp in self._request_times if timestamp > minute_cutoff)
-        count_hour = len(self._request_times)
-
-        if count_minute < self._per_minute and count_hour < self._per_hour:
-            self._request_times.append(now)
-            return None
-
-        waits: list[float] = []
-        if count_minute >= self._per_minute:
-            oldest_in_minute = next(t for t in self._request_times if t > minute_cutoff)
-            waits.append(oldest_in_minute + 60 - now)
-        if count_hour >= self._per_hour:
-            waits.append(self._request_times[0] + 3600 - now)
-        return max(min(waits), 0.0)
-
-    async def acquire(self) -> None:
-        """Block until both rate windows have room and no cooldown is active."""
-        while True:
-            async with self._lock:
-                wait = self._reserve(self._clock())
-                if wait is None:
-                    return
-            await asyncio.sleep(max(wait, 0.0))
-
-    async def wait_out_cooldown(self) -> None:
-        """Block while a connection cooldown is active — re-checking *only* the pause, not the window.
-
-        A request that already cleared ``acquire()`` can sit queued on the concurrency semaphore
-        for seconds while earlier requests drain. If one of those 429s and arms the cooldown in
-        that gap, this request would otherwise still hit the wire (acquire only gates on entry).
-        Calling this right before the HTTP call closes that gap so a throttle stops the requests
-        already past the gate, not just the next acquire() wave."""
-        while True:
-            async with self._lock:
-                now = self._clock()
-                if now >= self._paused_until:
-                    return
-                wait = self._paused_until - now
-            await asyncio.sleep(max(wait, 0.0))
-
-    def _apply_throttle(self, now: float, retry_after: float) -> None:
-        """Escalate the connection cooldown after a throttle. Caller must hold ``self._lock``."""
-        self._throttle_level = min(self._throttle_level + 1, _COOLDOWN_MAX_LEVEL)
-        cooldown = min(_COOLDOWN_CAP_S, _COOLDOWN_BASE_S * 2 ** (self._throttle_level - 1))
-        cooldown += random.uniform(0, _COOLDOWN_JITTER_S)
-        cooldown = max(cooldown, retry_after)
-        self._last_throttle_at = now
-        self._paused_until = max(self._paused_until, now + cooldown)
-        logger.info(
-            "graph_cooldown level=%d pause_s=%.1f retry_after=%.1f",
-            self._throttle_level, self._paused_until - now, retry_after,
-        )
-
-    async def register_throttle(self, retry_after: float = 0.0) -> None:
-        async with self._lock:
-            self._apply_throttle(self._clock(), retry_after)
+# Share in-flight limits across clients within a process. Idle semaphores disappear
+# when the last holder or waiter releases its reference.
+_slots: WeakValueDictionary[int, asyncio.Semaphore] = WeakValueDictionary()
 
 
-class _GraphBudget:
-    """One Microsoft connection's private rate window, cooldown, and concurrency cap."""
+class GraphRateLimiter(Protocol):
+    async def acquire(self, microsoft_connection_id: int) -> None: ...
 
-    def __init__(
-        self,
-        per_minute: int,
-        per_hour: int,
-        concurrency: int,
-        clock=time.monotonic,
-    ) -> None:
-        self.limiter = _GraphRateLimiter(per_minute, per_hour, clock)
-        self.semaphore = asyncio.Semaphore(concurrency)
-        self.last_used = clock()
-        self.active_requests = 0
-
-
-class _GraphBudgetRegistry:
-    """Lazy per-connection budget registry with amortized idle eviction."""
-
-    def __init__(
-        self,
-        per_minute: int,
-        per_hour: int,
-        concurrency: int,
-        *,
-        idle_evict_s: float,
-        evict_interval_s: float,
-        clock=time.monotonic,
-    ) -> None:
-        self._per_minute = per_minute
-        self._per_hour = per_hour
-        self._concurrency = concurrency
-        self._idle_evict_s = idle_evict_s
-        self._evict_interval_s = evict_interval_s
-        self._clock = clock
-        self._budgets: dict[GraphConnectionKey, _GraphBudget] = {}
-        self._lock = asyncio.Lock()
-        self._last_evicted = clock()
-
-    async def get(self, key: GraphConnectionKey) -> _GraphBudget:
-        async with self._lock:
-            now = self._clock()
-            if now - self._last_evicted > self._evict_interval_s:
-                self._evict_idle(now)
-                self._last_evicted = now
-
-            budget = self._budgets.get(key)
-            if budget is None:
-                budget = _GraphBudget(
-                    self._per_minute,
-                    self._per_hour,
-                    self._concurrency,
-                    self._clock,
-                )
-                self._budgets[key] = budget
-            budget.last_used = now
-            budget.active_requests += 1
-            return budget
-
-    async def release(self, key: GraphConnectionKey, budget: _GraphBudget) -> None:
-        async with self._lock:
-            current = self._budgets.get(key)
-            if current is not budget:
-                return
-            budget.active_requests = max(0, budget.active_requests - 1)
-            budget.last_used = self._clock()
-
-    def _evict_idle(self, now: float) -> None:
-        expired_keys = [
-            key for key, budget in self._budgets.items()
-            if budget.active_requests == 0 and now - budget.last_used > self._idle_evict_s
-        ]
-        for key in expired_keys:
-            del self._budgets[key]
-
-
-_budget_registry = _GraphBudgetRegistry(
-    settings.SYNC_GRAPH_RATE_PER_MINUTE,
-    settings.SYNC_GRAPH_RATE_PER_HOUR,
-    settings.SYNC_GRAPH_CONCURRENCY,
-    idle_evict_s=settings.SYNC_GRAPH_BUDGET_IDLE_EVICT_S,
-    evict_interval_s=settings.SYNC_GRAPH_BUDGET_EVICT_INTERVAL_S,
-)
+    async def throttle(self, microsoft_connection_id: int, retry_after: float) -> None: ...
 
 
 def _is_retryable(error: BaseException) -> bool:
+    if settings.LAMBDA_COMPONENT == "api":
+        return False  # keep retries out of the HTTP API deadline
     if isinstance(error, httpx.HTTPStatusError):
         return error.response.status_code in _RETRYABLE_STATUS_CODES
     # Transport-level failures (timeouts, connection/read/protocol errors) are transient under
@@ -272,13 +84,13 @@ def _is_retryable(error: BaseException) -> bool:
 
 
 def _parse_retry_after(response: httpx.Response) -> float:
-    """Seconds from a Retry-After header (delta-seconds form only), capped. OneNote omits it,
-    but other Graph endpoints may send it and honoring it is correct and cheap."""
+    """Honor Graph's delta-seconds even when the requested pause exceeds two minutes."""
     value = response.headers.get("retry-after")
     if not value:
         return 0.0
     try:
-        return min(float(value), _RETRY_AFTER_CAP_S)
+        seconds = float(value)
+        return seconds if math.isfinite(seconds) and seconds > 0 else 0.0
     except ValueError:
         return 0.0  # HTTP-date form unsupported; fall back to the computed backoff
 
@@ -473,6 +285,8 @@ def composite_page(
     (under Vision's 75 MP per-image cap, above which it silently downscales). One
     Vision call per page — no tiling.
     """
+    from PIL import Image, ImageDraw
+
     image_elements = [element for element in elements if element.kind == "image" and element.image_url]
 
     if not image_elements and not ink_strokes:
@@ -549,12 +363,19 @@ def composite_page(
 
 
 class GraphClient:
-    def __init__(self, *, timeout: float = 30.0, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        limiter: GraphRateLimiter,
+        timeout: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._limiter = limiter
         # GraphClient owns its transport. Pool sized above one connection's concurrency cap
         # so the per-connection cap is binding for today's serial worker. Tests inject a
         # transport (e.g. httpx.MockTransport) to avoid real network calls.
         self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout),
+            timeout=httpx.Timeout(8 if settings.LAMBDA_COMPONENT == "api" else timeout),
             limits=httpx.Limits(
                 max_connections=settings.SYNC_GRAPH_CONCURRENCY * 2,
                 max_keepalive_connections=settings.SYNC_GRAPH_CONCURRENCY,
@@ -583,27 +404,17 @@ class GraphClient:
         url: str,
         access_token: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> httpx.Response:
-        # Pace against the OneNote rate limits and honor any active throttle cooldown BEFORE
-        # taking a concurrency slot, so a backoff/cooldown wait releases the slot rather than
-        # holding one of the 5 the whole time.
-        budget = await _budget_registry.get(connection_key)
-        try:
-            await budget.limiter.acquire()
-            async with budget.semaphore:
-                # Re-check the cooldown after taking a concurrency slot: a sibling request may have
-                # 429'd and armed the pause while we waited here, and acquire() only gates on entry.
-                await budget.limiter.wait_out_cooldown()
-                response = await self._client.get(url, headers=self._headers(access_token))
-            # A throttle/overload response pauses this connection's budget before raising so
-            # tenacity retries and sibling requests for the same account observe the cooldown.
+        # Reserve immediately before each HTTP attempt, including retries and pagination.
+        slot = _slots.setdefault(microsoft_connection_id, asyncio.Semaphore(settings.SYNC_GRAPH_CONCURRENCY))
+        async with slot:
+            await self._limiter.acquire(microsoft_connection_id)
+            response = await self._client.get(url, headers=self._headers(access_token))
             if response.status_code in _THROTTLE_STATUS_CODES:
-                await budget.limiter.register_throttle(_parse_retry_after(response))
+                await self._limiter.throttle(microsoft_connection_id, _parse_retry_after(response))
             response.raise_for_status()
             return response
-        finally:
-            await _budget_registry.release(connection_key, budget)
 
     async def _get_all(
         self,
@@ -611,7 +422,7 @@ class GraphClient:
         access_token: str,
         model: type[_M],
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> GraphList[_M]:
         """Enumerate a Graph collection via ``$skip`` paging; return items + completeness.
 
@@ -626,17 +437,22 @@ class GraphClient:
             paged_url = f"{url}{separator}$top={_GRAPH_LIST_PAGE_SIZE}&$skip={skip}"
             if skip == 0:
                 paged_url += "&$count=true"
-            response = await self._get(paged_url, access_token, connection_key=connection_key)
+            response = await self._get(
+                paged_url, access_token, microsoft_connection_id=microsoft_connection_id
+            )
             data = response.json()
             if skip == 0:
                 raw_count = data.get("@odata.count")
                 expected_count = raw_count if isinstance(raw_count, int) else None
             page = data.get("value", [])
-            items.extend(model.model_validate(item) for item in page)  # type: ignore[attr-defined]
+            items.extend(model.model_validate(item) for item in page)
             if len(page) < _GRAPH_LIST_PAGE_SIZE:
                 break
             skip += _GRAPH_LIST_PAGE_SIZE
-        complete = expected_count is not None and len(items) >= expected_count
+        complete = (
+            expected_count is not None and len(items) == expected_count
+            and len(items) == len({item.id for item in items})
+        )
         return GraphList(items=items, complete=complete)
 
     async def _get_content_with_inkml(
@@ -644,14 +460,14 @@ class GraphClient:
         access_token: str,
         page_id: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> tuple[str, str | None]:
         """Fetch page HTML and InkML in one beta call.
 
         Raises on HTTP failure so the caller can fall back to the v1.0 HTML endpoint.
         """
         url = f"{_BETA_URL}/me/onenote/pages/{page_id}/content?includeInkML=true"
-        response = await self._get(url, access_token, connection_key=connection_key)
+        response = await self._get(url, access_token, microsoft_connection_id=microsoft_connection_id)
         content_type = response.headers.get("content-type", "")
         html, inkml_xml = _split_content_multipart(content_type, response.content)
         if html is None:
@@ -664,13 +480,13 @@ class GraphClient:
         self,
         access_token: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> GraphList[GraphNotebook]:
         return await self._get_all(
             f"{_BASE_URL}/me/onenote/notebooks",
             access_token,
             GraphNotebook,
-            connection_key=connection_key,
+            microsoft_connection_id=microsoft_connection_id,
         )
 
     async def get_sections(
@@ -678,13 +494,13 @@ class GraphClient:
         access_token: str,
         notebook_id: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> GraphList[GraphSection]:
         return await self._get_all(
             f"{_BASE_URL}/me/onenote/notebooks/{notebook_id}/sections",
             access_token,
             GraphSection,
-            connection_key=connection_key,
+            microsoft_connection_id=microsoft_connection_id,
         )
 
     async def get_pages(
@@ -692,13 +508,13 @@ class GraphClient:
         access_token: str,
         section_id: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> GraphList[GraphPage]:
         return await self._get_all(
             f"{_BASE_URL}/me/onenote/sections/{section_id}/pages",
             access_token,
             GraphPage,
-            connection_key=connection_key,
+            microsoft_connection_id=microsoft_connection_id,
         )
 
     async def get_page_content(
@@ -706,12 +522,12 @@ class GraphClient:
         access_token: str,
         page_id: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> str:
         response = await self._get(
             f"{_BASE_URL}/me/onenote/pages/{page_id}/content",
             access_token,
-            connection_key=connection_key,
+            microsoft_connection_id=microsoft_connection_id,
         )
         return response.text
 
@@ -720,10 +536,12 @@ class GraphClient:
         access_token: str,
         resource_url: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> bytes:
         """Fetch image bytes from a Graph resource URL extracted from page HTML."""
-        response = await self._get(resource_url, access_token, connection_key=connection_key)
+        response = await self._get(
+            resource_url, access_token, microsoft_connection_id=microsoft_connection_id
+        )
         return response.content
 
     async def get_page_content_with_ink(
@@ -731,7 +549,7 @@ class GraphClient:
         access_token: str,
         page_id: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> GraphPageContent:
         """Fetch page content and parse elements in visual reading order (CSS top/left sorted).
 
@@ -743,14 +561,17 @@ class GraphClient:
             html, inkml_xml = await self._get_content_with_inkml(
                 access_token,
                 page_id,
-                connection_key=connection_key,
+                microsoft_connection_id=microsoft_connection_id,
             )
-        except Exception as error:
+        except (httpx.HTTPError, GraphAPIError) as error:
+            # Database errors and rate-limit deferrals must propagate without a second attempt.
             logger.warning(
                 "Beta content fetch failed for page %s (%s) — falling back to v1.0 /content without ink",
                 page_id, error,
             )
-            html = await self.get_page_content(access_token, page_id, connection_key=connection_key)
+            html = await self.get_page_content(
+                access_token, page_id, microsoft_connection_id=microsoft_connection_id
+            )
             inkml_xml = None
 
         elements = _parse_page_elements(html)

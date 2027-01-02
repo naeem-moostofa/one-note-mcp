@@ -1,3 +1,6 @@
+from datetime import datetime
+
+
 class MSALAuthError(Exception):
     """Raised when MSAL cannot acquire a token and user re-authentication is required."""
 
@@ -10,6 +13,16 @@ class AppError(Exception):
     """Base for domain errors; each subclass sets status_code, read by the handler in main.py."""
 
     status_code = 500
+
+
+class GraphDeferred(AppError):
+    """Let the API return immediately and the sync worker schedule a later attempt."""
+
+    status_code = 429
+
+    def __init__(self, retry_at: datetime) -> None:
+        self.retry_at = retry_at
+        super().__init__("OneNote rate limit reached. Retry later.")
 
 
 class ResourceNotFoundError(AppError):

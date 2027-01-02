@@ -17,7 +17,6 @@ import asyncio
 import logging
 import sys
 
-from app.clients.graph_client import GraphClient
 from app.clients.msal_client import get_msal_client
 from app.clients.ocr_client import get_ocr_client
 from app.core.database import AsyncSessionLocal
@@ -25,6 +24,7 @@ from app.models import SyncJobKind, SyncJobSource
 from app.repositories.microsoft_connection_repository import MicrosoftConnectionRepository
 from app.repositories.notebook_repository import NotebookRepository
 from app.repositories.sync_job_repository import SyncJobRepository
+from app.services.graph_rate_limiter import create_graph_client
 from app.services.sync_service import SyncService
 
 logging.basicConfig(
@@ -44,13 +44,15 @@ async def enqueue_jobs(notebook_id: int | None) -> None:
             if notebook is None:
                 logger.error("Notebook %s not found — nothing enqueued", notebook_id)
                 return
-            connection = await MicrosoftConnectionRepository(session).get_by_user_id(notebook.user_id)
-            if connection is None:
+            microsoft_connection = await MicrosoftConnectionRepository(session).get_by_user_id(
+                notebook.user_id
+            )
+            if microsoft_connection is None:
                 logger.error("No Microsoft connection for notebook %s — nothing enqueued", notebook_id)
                 return
             created = await job_repo.enqueue(
                 kind=SyncJobKind.NOTEBOOK_CONTENT,
-                connection_id=connection.id,
+                microsoft_connection_id=microsoft_connection.id,
                 user_id=notebook.user_id,
                 notebook_id=notebook_id,
                 source=SyncJobSource.CLI,
@@ -63,25 +65,29 @@ async def enqueue_jobs(notebook_id: int | None) -> None:
             )
             return
 
-        connections = await MicrosoftConnectionRepository(session).get_all_active()
+        microsoft_connections = await MicrosoftConnectionRepository(session).get_all_active()
         enqueued = 0
-        for connection in connections:
+        for microsoft_connection in microsoft_connections:
             created = await job_repo.enqueue(
                 kind=SyncJobKind.DISCOVERY,
-                connection_id=connection.id,
-                user_id=connection.user_id,
+                microsoft_connection_id=microsoft_connection.id,
+                user_id=microsoft_connection.user_id,
                 source=SyncJobSource.AUTO,
             )
             if created is not None:
                 enqueued += 1
         await session.commit()
-        logger.info("Enqueued %d discovery job(s) across %d active connection(s)", enqueued, len(connections))
+        logger.info(
+            "Enqueued %d discovery job(s) across %d active connection(s)",
+            enqueued,
+            len(microsoft_connections),
+        )
 
 
 async def run_inline(notebooks_only: bool, notebook_id: int | None, force: bool) -> None:
     """Debug-only: do the sync directly in this process (the pre-queue behaviour)."""
     logger.warning("Running inline (queue bypassed) — do NOT use while the worker is running")
-    async with GraphClient() as graph_client:
+    async with create_graph_client() as graph_client:
         async with AsyncSessionLocal() as session:
             try:
                 service = SyncService(

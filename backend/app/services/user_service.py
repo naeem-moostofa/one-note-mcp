@@ -19,11 +19,11 @@ class UserService:
         user = await self._user_repo.get_by_id(user_id)
         if user is None:
             raise ResourceNotFoundError("User not found")
-        connection = await self._microsoft_connection_repo.get_by_user_id(user_id)
+        microsoft_connection = await self._microsoft_connection_repo.get_by_user_id(user_id)
         return MeResponse(
             id=user.id,
             email=user.email,
             display_name=user.display_name,
             created_at=user.created_at,
-            microsoft_status=connection.status if connection else None,
+            microsoft_status=microsoft_connection.status if microsoft_connection else None,
         )

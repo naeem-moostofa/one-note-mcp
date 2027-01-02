@@ -10,8 +10,8 @@ class MicrosoftConnectionRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def get_by_id(self, connection_id: int) -> MicrosoftConnectionResponse | None:
-        row = await self.session.get(MicrosoftConnection, connection_id)
+    async def get_by_id(self, microsoft_connection_id: int) -> MicrosoftConnectionResponse | None:
+        row = await self.session.get(MicrosoftConnection, microsoft_connection_id)
         return MicrosoftConnectionResponse.model_validate(row) if row else None
 
     async def get_by_user_id(self, user_id: int) -> MicrosoftConnectionResponse | None:
@@ -40,10 +40,10 @@ class MicrosoftConnectionRepository:
         )
         return MicrosoftConnectionResponse.model_validate(row)
 
-    async def update(self, connection_id: int, data: MicrosoftConnectionUpdate) -> None:
+    async def update(self, microsoft_connection_id: int, data: MicrosoftConnectionUpdate) -> None:
         await self.session.execute(
             update(MicrosoftConnection)
-            .where(MicrosoftConnection.id == connection_id)
+            .where(MicrosoftConnection.id == microsoft_connection_id)
             .values(**data.model_dump(exclude_unset=True))
         )
 
