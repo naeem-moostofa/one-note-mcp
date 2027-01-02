@@ -27,7 +27,7 @@ async def resolve(token: str) -> ResolvedMCPConnection | None:
         return None
     user_id = 1 if token == "onmcp_alice" else 2
     return ResolvedMCPConnection(
-        connection_id=user_id,
+        mcp_connection_id=user_id + 100,
         user_id=user_id,
         allowed_notebook_ids=[user_id],
         walkthrough_completed=True,

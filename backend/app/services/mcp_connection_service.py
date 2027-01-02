@@ -43,7 +43,7 @@ def _hash_token(raw_token: str) -> str:
 class MCPConnectionService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
-        self._repo = MCPConnectionRepository(session)
+        self._mcp_connection_repo = MCPConnectionRepository(session)
         self._notebook_repo = NotebookRepository(session)
         self._user_repo = UserRepository(session)
 
@@ -51,27 +51,27 @@ class MCPConnectionService:
         """Hash, look up, check revoked, intersect scope with sync-enabled notebooks,
         and touch `last_used_at`. Returns None for any auth failure so the caller
         can map every failure mode to a single 401 without leaking details."""
-        connection = await self._repo.get_by_token_hash(_hash_token(raw_token))
-        if connection is None or connection.revoked_at is not None:
+        mcp_connection = await self._mcp_connection_repo.get_by_token_hash(_hash_token(raw_token))
+        if mcp_connection is None or mcp_connection.revoked_at is not None:
             return None
 
-        user_notebooks = await self._notebook_repo.list_by_user(connection.user_id)
+        user_notebooks = await self._notebook_repo.list_by_user(mcp_connection.user_id)
         sync_enabled_ids = {notebook.id for notebook in user_notebooks if notebook.sync_enabled}
-        if connection.scope_all_notebooks:
+        if mcp_connection.scope_all_notebooks:
             allowed = sorted(sync_enabled_ids)
         else:
-            requested = set(connection.notebook_ids or [])
+            requested = set(mcp_connection.notebook_ids or [])
             allowed = sorted(requested & sync_enabled_ids)
 
-        await self._repo.update(
-            connection.id,
+        await self._mcp_connection_repo.update(
+            mcp_connection.id,
             MCPConnectionUpdate(last_used_at=datetime.now(timezone.utc)),
         )
 
-        user = await self._user_repo.get_by_id(connection.user_id)
+        user = await self._user_repo.get_by_id(mcp_connection.user_id)
         return ResolvedMCPConnection(
-            connection_id=connection.id,
-            user_id=connection.user_id,
+            mcp_connection_id=mcp_connection.id,
+            user_id=mcp_connection.user_id,
             allowed_notebook_ids=allowed,
             walkthrough_completed=user.walkthrough_completed if user else False,
         )
@@ -94,7 +94,7 @@ class MCPConnectionService:
                 raise InvalidRequestError("one or more notebook_ids are invalid")
 
         raw_token = _RAW_TOKEN_PREFIX + secrets.token_urlsafe(32)
-        record = await self._repo.create(
+        record = await self._mcp_connection_repo.create(
             user_id,
             MCPConnectionCreate(
                 token_hash=_hash_token(raw_token),
@@ -114,16 +114,16 @@ class MCPConnectionService:
         )
 
     async def list_for_user(self, user_id: int) -> list[MCPConnectionResponse]:
-        return await self._repo.list_by_user(user_id)
+        return await self._mcp_connection_repo.list_by_user(user_id)
 
-    async def revoke(self, user_id: int, connection_id: int) -> None:
+    async def revoke(self, user_id: int, mcp_connection_id: int) -> None:
         """Set revoked_at — 404 if the connection doesn't exist, 403 if it isn't owned."""
-        connection = await self._repo.get_by_id(connection_id)
-        if connection is None:
+        mcp_connection = await self._mcp_connection_repo.get_by_id(mcp_connection_id)
+        if mcp_connection is None:
             raise ResourceNotFoundError("Connection not found")
-        if connection.user_id != user_id:
+        if mcp_connection.user_id != user_id:
             raise ForbiddenError("Not your connection")
-        await self._repo.update(
-            connection_id,
+        await self._mcp_connection_repo.update(
+            mcp_connection_id,
             MCPConnectionUpdate(revoked_at=datetime.now(timezone.utc)),
         )

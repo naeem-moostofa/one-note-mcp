@@ -139,7 +139,10 @@ else:
         if token in ("onmcp_alice", "onmcp_bob"):
             uid = 1 if token.endswith("alice") else 2
             return ResolvedMCPConnection(
-                connection_id=uid, user_id=uid, allowed_notebook_ids=[uid], walkthrough_completed=True
+                mcp_connection_id=uid + 100,
+                user_id=uid,
+                allowed_notebook_ids=[uid],
+                walkthrough_completed=True,
             )
 
     with (

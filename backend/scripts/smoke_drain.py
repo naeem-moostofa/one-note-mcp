@@ -47,14 +47,14 @@ async def check():
 
     async with AsyncSessionLocal.begin() as db:
         assert await db.scalar(text("SHOW lock_timeout")) == "10s"
-        db.add(User(id=1, microsoft_oid="one", email="one@test.invalid", display_name="one"))
+        db.add(User(id=41, microsoft_oid="one", email="one@test.invalid", display_name="one"))
         await db.flush()
-        db.add(MicrosoftConnection(id=1, user_id=1, encrypted_msal_token_cache="fake"))
-        db.add(Notebook(id=1, user_id=1, onenote_id="one", display_name="Notebook", sync_enabled=True))
+        db.add(MicrosoftConnection(id=1, user_id=41, encrypted_msal_token_cache="fake"))
+        db.add(Notebook(id=1, user_id=41, onenote_id="one", display_name="Notebook", sync_enabled=True))
     async with AsyncSessionLocal() as db:
         service = NotebookService(db)
         try:
-            await service.start_notebook_sync(1, 1)
+            await service.start_notebook_sync(41, 1)
         except DispatchError:
             pass
         else:
@@ -62,13 +62,13 @@ async def check():
         settings.SYNC_WORKER_ALIAS = "mock"
         with patch("app.services.sync_dispatch._dispatch", side_effect=RuntimeError):
             try:
-                await service.start_notebook_sync(1, 1)
+                await service.start_notebook_sync(41, 1)
             except DispatchError:
                 pass
             else:
                 raise AssertionError("Lost wake-up not reported")
         with patch("app.services.sync_dispatch._dispatch") as dispatch:
-            assert not await service.start_notebook_sync(1, 1)
+            assert not await service.start_notebook_sync(41, 1)
             dispatch.assert_called_once()
 
     settings.LAMBDA_COMPONENT = "worker"
@@ -76,6 +76,7 @@ async def check():
     winners = [j for j in await asyncio.gather(drain.claim(), drain.claim()) if j]
     assert len(winners) == 1
     old = winners[0]
+    assert old.user_id == 41 and old.microsoft_connection_id == 1
     async with AsyncSessionLocal.begin() as db:
         await db.execute(update(SyncJob).values(lease_expires_at=func.now() - timedelta(seconds=1)))
     job = await drain.claim()
@@ -134,6 +135,7 @@ async def check():
             )
         await due()
         await drain.drain({"action": "drain"}, context)
+        assert all(c.kwargs["microsoft_connection_id"] == 1 for c in fetch.await_args_list)
         assert schedule.called and [c.args[1] for c in fetch.await_args_list] == ["p1", "p2", "p2"]
         async with AsyncSessionLocal() as db:
             row = await db.get(SyncJob, job.id)
@@ -143,20 +145,20 @@ async def check():
             assert await db.scalar(select(func.count(SyncOCRCache.job_id))) == 0
         # Unchanged notebook must not call OCR again.
         async with AsyncSessionLocal() as db:
-            await NotebookService(db).start_notebook_sync(1, 1)
+            await NotebookService(db).start_notebook_sync(41, 1)
         await drain.drain({"action": "drain"}, context)
         assert fetch.await_count == 3 and await drain.next_wake() is None
         # The original pre-migration rows have no per-page version.
         async with AsyncSessionLocal.begin() as db:
             await db.execute(update(Page).values(source_modified_at=None))
         async with AsyncSessionLocal() as db:
-            await NotebookService(db).start_notebook_sync(1, 1)
+            await NotebookService(db).start_notebook_sync(41, 1)
         await drain.drain({"action": "drain"}, context)
         assert fetch.await_count == 3 and await drain.next_wake() is None
         # A partial scan cannot erase content.
         listing.return_value = GraphList(items=[], complete=False)
         async with AsyncSessionLocal() as db:
-            await NotebookService(db).start_notebook_sync(1, 1)
+            await NotebookService(db).start_notebook_sync(41, 1)
         await drain.drain({"action": "drain"}, context)
         async with AsyncSessionLocal() as db:
             assert await db.scalar(select(func.count(Page.id))) == 2
@@ -178,7 +180,7 @@ async def check():
 
         # Lease exhaustion also needs a signal when the reaper finds no next job.
         async with AsyncSessionLocal() as db:
-            await NotebookService(db).start_notebook_sync(1, 1)
+            await NotebookService(db).start_notebook_sync(41, 1)
         orphan = await drain.claim()
         async with AsyncSessionLocal.begin() as db:
             await db.execute(
@@ -259,8 +261,8 @@ async def check_graph_limits():
         # Neither kind of read should implicitly create a row.
         async with AsyncSessionLocal.begin() as db:
             budgets = GraphBudgetRepository(db)
-            assert await budgets.get_by_connection_id(1) is None
-            assert await budgets.get_by_connection_id(1, for_update=True) is None
+            assert await budgets.get_by_microsoft_connection_id(1) is None
+            assert await budgets.get_by_microsoft_connection_id(1, for_update=True) is None
             assert await db.get(GraphBudget, 1) is None
 
         # Race independent sessions against a missing row. Only one may reserve.
@@ -279,9 +281,9 @@ async def check_graph_limits():
     async with AsyncSessionLocal.begin() as waiter:
         pid = await waiter.scalar(select(func.pg_backend_pid()))
         async with AsyncSessionLocal.begin() as holder:
-            await GraphBudgetRepository(holder).get_by_connection_id(1, for_update=True)
+            await GraphBudgetRepository(holder).get_by_microsoft_connection_id(1, for_update=True)
             pending = asyncio.create_task(
-                GraphBudgetRepository(waiter).get_by_connection_id(1, for_update=True)
+                GraphBudgetRepository(waiter).get_by_microsoft_connection_id(1, for_update=True)
             )
             async with asyncio.timeout(5):
                 while not await holder.scalar(
@@ -299,7 +301,7 @@ async def check_graph_limits():
     # Throttling on beta must not trigger the HTML fallback or an immediate retry.
     respond = Mock(return_value=httpx.Response(429, headers={"Retry-After": "300"}))
     async with GraphClient(limiter=SharedGraphRateLimiter(), transport=httpx.MockTransport(respond)) as graph:
-        until = await deferred(graph.get_page_content_with_ink("test", "page", connection_key=1))
+        until = await deferred(graph.get_page_content_with_ink("test", "page", microsoft_connection_id=1))
         assert until >= now + timedelta(seconds=300)
         respond.assert_called_once()
 
@@ -309,8 +311,8 @@ async def check_graph_limits():
     for component in ("api", "worker"):
         with patch.object(settings, "LAMBDA_COMPONENT", component):
             async with create_graph_client() as graph:
-                with patch.object(graph._client, "get") as get:
-                    assert await deferred(graph.get_notebooks("test", connection_key=1)) == until
+                with patch.object(graph._client, "get", side_effect=AssertionError("HTTP during cooldown")) as get:
+                    assert await deferred(graph.get_notebooks("test", microsoft_connection_id=1)) == until
                     get.assert_not_called()
 
     # A throttle can be the first write. The longest deadline must survive racing writers.
@@ -323,7 +325,7 @@ async def check_graph_limits():
     async with AsyncSessionLocal.begin() as db:
         budgets = GraphBudgetRepository(db)
         await budgets.create(2)  # A duplicate insert must preserve the cooldown.
-        state = await budgets.get_by_connection_id(2, for_update=True)
+        state = await budgets.get_by_microsoft_connection_id(2, for_update=True)
         # A missing Retry-After defaults to 60 seconds, measured on the database clock.
         assert before + minute <= deadlines[1] <= state.checked_at + minute
         assert state.starts == [] and state.retry_at == max(deadlines)
@@ -331,7 +333,7 @@ async def check_graph_limits():
     await SharedGraphRateLimiter().acquire(2)
     async with AsyncSessionLocal() as db:
         assert len((await db.get(GraphBudget, 1)).starts) == 2
-        state = await GraphBudgetRepository(db).get_by_connection_id(2)
+        state = await GraphBudgetRepository(db).get_by_microsoft_connection_id(2)
         assert len(state.starts) == 1 and state.retry_at == before
 
     # Race for the last slot at the actual default. Only the winner may send HTTP.
@@ -342,7 +344,7 @@ async def check_graph_limits():
     with patch.multiple(settings, SYNC_GRAPH_RATE_PER_MINUTE=per_minute, SYNC_GRAPH_RATE_PER_HOUR=per_hour):
         async with GraphClient(limiter=SharedGraphRateLimiter(), transport=httpx.MockTransport(images)) as graph:
             attempts = await asyncio.gather(
-                *(graph.get_page_image("test", f"https://example.test/{i}/$value", connection_key=2)
+                *(graph.get_page_image("test", f"https://example.test/{i}/$value", microsoft_connection_id=2)
                   for i in range(5)),
                 return_exceptions=True,
             )
@@ -359,7 +361,7 @@ async def check_graph_limits():
     with patch.object(limiter, "acquire", failed):
         async with GraphClient(limiter=limiter, transport=httpx.MockTransport(respond)) as graph:
             try:
-                await graph.get_page_content_with_ink("test", "page", connection_key=2)
+                await graph.get_page_content_with_ink("test", "page", microsoft_connection_id=2)
             except RuntimeError:
                 pass
             else:
@@ -377,8 +379,60 @@ async def check_graph_limits():
         for _ in range(2):
             async with create_graph_client() as graph:
                 with patch.object(graph._client, "get", return_value=Mock(status_code=200)):
-                    await graph.get_page_content("test", "page", connection_key=3)
+                    await graph.get_page_content("test", "page", microsoft_connection_id=3)
         sleep.assert_awaited_once_with(60)
+
+
+async def check_connection_rename():
+    """Exercise both directions with existing jobs and budgets on the disposable database."""
+    import asyncpg
+
+    db = await asyncpg.connect(
+        host="127.0.0.1",
+        port=int(os.environ["POSTGRES_PORT"]),
+        user="localtest",
+        database="postgres",
+        password=os.environ["POSTGRES_PASSWORD"],
+    )
+    try:
+        await db.execute("""
+            INSERT INTO users (id, microsoft_oid, email, display_name)
+                VALUES (41, 'test', 'test@example.invalid', 'Test');
+            INSERT INTO microsoft_connections (id, user_id, encrypted_msal_token_cache, status)
+                VALUES (52, 41, 'fake', 'ACTIVE');
+            INSERT INTO mcp_connections (id, user_id, token_hash, scope_all_notebooks)
+                VALUES (63, 41, 'fake', true);
+            INSERT INTO sync_jobs (kind, connection_id, user_id, source, generation)
+                VALUES ('DISCOVERY', 52, 41, 'AUTO', 3);
+            INSERT INTO graph_budgets (connection_id, starts, retry_at)
+                VALUES (52, ARRAY[now()], now() + interval '1 minute');
+        """)
+        for direction, revision, column in (
+            ("upgrade", "8bf54e9cd261", "microsoft_connection_id"),
+            ("downgrade", "9a5d1718e652", "connection_id"),
+            ("upgrade", "head", "microsoft_connection_id"),
+        ):
+            await asyncio.to_thread(
+                subprocess.run, [sys.executable, "-m", "alembic", direction, revision], check=True
+            )
+            row = await db.fetchrow(f"""
+                SELECT j.{column}, j.generation, b.retry_at - b.starts[1]
+                FROM sync_jobs j JOIN graph_budgets b USING ({column}) WHERE j.user_id = 41
+            """)
+            assert tuple(row) == (52, 3, timedelta(minutes=1))
+            # The partial unique index must still reject a duplicate discovery job.
+            duplicate = await db.fetchval(f"""
+                INSERT INTO sync_jobs (kind, {column}, user_id, source) VALUES ('DISCOVERY', 52, 41, 'AUTO')
+                ON CONFLICT DO NOTHING RETURNING id
+            """)
+            assert duplicate is None
+        await db.execute("DELETE FROM microsoft_connections WHERE id = 52")
+        assert not await db.fetchval("SELECT EXISTS (SELECT FROM sync_jobs)")
+        assert not await db.fetchval("SELECT EXISTS (SELECT FROM graph_budgets)")
+        assert await db.fetchval("SELECT user_id FROM mcp_connections WHERE id = 63") == 41
+        await db.execute("DELETE FROM users WHERE id = 41")
+    finally:
+        await db.close()
 
 
 def main():
@@ -429,8 +483,9 @@ def main():
         ctl = ["pg_ctl", "-D", data, "-w"]
         subprocess.run([*ctl, "-l", root / "log", "-o", f"-h 127.0.0.1 -p {port}", "start"], check=True)
         try:
-            for command in (["upgrade", "head"], ["downgrade", "f7b3d1e9a204"], ["upgrade", "head"]):
+            for command in (["upgrade", "head"], ["downgrade", "f7b3d1e9a204"], ["upgrade", "9a5d1718e652"]):
                 subprocess.run([sys.executable, "-m", "alembic", *command], check=True)
+            asyncio.run(check_connection_rename())
             os.environ["POSTGRES_POOLED"] = "true"
             asyncio.run(check())
         finally:

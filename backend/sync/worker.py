@@ -192,7 +192,7 @@ class SyncWorker:
             service = self._build_service(session)
             job_repo = SyncJobRepository(session)
             try:
-                notebooks = await service.discover_notebooks(job.connection_id)
+                notebooks = await service.discover_notebooks(job.microsoft_connection_id)
                 await session.commit()  # persist the upserted/pruned notebook list
 
                 enabled = [notebook for notebook in notebooks if notebook.sync_enabled]
@@ -200,7 +200,7 @@ class SyncWorker:
                 for notebook in enabled:
                     created = await job_repo.enqueue(
                         kind=SyncJobKind.NOTEBOOK_CONTENT,
-                        connection_id=job.connection_id,
+                        microsoft_connection_id=job.microsoft_connection_id,
                         user_id=job.user_id,
                         notebook_id=notebook.id,
                         source=SyncJobSource.AUTO,

@@ -49,26 +49,37 @@ async def _download_pdf(notebook_filter: str, attachment_filter: str, dest: Path
         return dest.name
 
     async with AsyncSessionLocal() as session:
-        connections = await MicrosoftConnectionRepository(session).get_all_active()
-    if not connections:
+        microsoft_connections = await MicrosoftConnectionRepository(session).get_all_active()
+    if not microsoft_connections:
         logger.error("No active Microsoft connections.")
         return None
 
     msal_client = get_msal_client()
     async with create_graph_client() as graph:
-        for connection in connections:
+        for microsoft_connection in microsoft_connections:
             try:
-                token = msal_client.acquire_token_silent(decrypt(connection.encrypted_msal_token_cache)).access_token
+                token = msal_client.acquire_token_silent(
+                    decrypt(microsoft_connection.encrypted_msal_token_cache)
+                ).access_token
             except Exception as error:
-                logger.warning("Skipping connection %s (%s)", connection.id, error)
+                logger.warning("Skipping connection %s (%s)", microsoft_connection.id, error)
                 continue
-            connection_key = connection.id
-            for notebook in (await graph.get_notebooks(token, connection_key=connection_key)).items:
+            microsoft_connection_id = microsoft_connection.id
+            notebooks = await graph.get_notebooks(token, microsoft_connection_id=microsoft_connection_id)
+            for notebook in notebooks.items:
                 if notebook_filter.lower() not in notebook.display_name.lower():
                     continue
-                for section in (await graph.get_sections(token, notebook.id, connection_key=connection_key)).items:
-                    for page in (await graph.get_pages(token, section.id, connection_key=connection_key)).items:
-                        html = await graph.get_page_content(token, page.id, connection_key=connection_key)
+                sections = await graph.get_sections(
+                    token, notebook.id, microsoft_connection_id=microsoft_connection_id
+                )
+                for section in sections.items:
+                    pages = await graph.get_pages(
+                        token, section.id, microsoft_connection_id=microsoft_connection_id
+                    )
+                    for page in pages.items:
+                        html = await graph.get_page_content(
+                            token, page.id, microsoft_connection_id=microsoft_connection_id
+                        )
                         for obj in BeautifulSoup(html, "html.parser").find_all("object"):
                             name = obj.get("data-attachment") or ""
                             if (obj.get("type") or "").lower() == "application/pdf" \
@@ -77,7 +88,7 @@ async def _download_pdf(notebook_filter: str, attachment_filter: str, dest: Path
                                 pdf_bytes = await graph.get_page_image(
                                     token,
                                     obj["data"],
-                                    connection_key=connection_key,
+                                    microsoft_connection_id=microsoft_connection_id,
                                 )
                                 dest.write_bytes(pdf_bytes)
                                 logger.info("Saved %d bytes to %s", len(pdf_bytes), dest)

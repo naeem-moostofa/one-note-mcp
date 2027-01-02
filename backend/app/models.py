@@ -198,7 +198,9 @@ class SyncOCRCache(Base):
 class GraphBudget(Base):
     __tablename__ = "graph_budgets"
 
-    connection_id = Column(Integer, ForeignKey("microsoft_connections.id", ondelete="CASCADE"), primary_key=True)
+    microsoft_connection_id = Column(
+        Integer, ForeignKey("microsoft_connections.id", ondelete="CASCADE"), primary_key=True
+    )
     starts = Column(ARRAY(DateTime(timezone=True)), nullable=False, server_default=text("'{}'"))
     retry_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -209,14 +211,16 @@ class SyncJob(Base):
     Every sync entry point (UI, cron, CLI) is a producer that enqueues a row here. The
     Lambda worker and live notebook listings share a GraphBudget per Microsoft connection. The
     two partial unique indexes enforce "at most one active job" per notebook (for content jobs)
-    and per connection (for discovery jobs), making enqueue idempotent under spam-clicks and
+    and per Microsoft connection (for discovery jobs), making enqueue idempotent under spam-clicks and
     overlapping cron runs. See plans/sync-rate-limit-fix-plan.md."""
 
     __tablename__ = "sync_jobs"
 
     id = Column(Integer, primary_key=True)
     kind = Column(SAEnum(SyncJobKind, name="sync_job_kind"), nullable=False)
-    connection_id = Column(Integer, ForeignKey("microsoft_connections.id", ondelete="CASCADE"), nullable=False)
+    microsoft_connection_id = Column(
+        Integer, ForeignKey("microsoft_connections.id", ondelete="CASCADE"), nullable=False
+    )
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     # null for discovery jobs; cascades so deleting a notebook clears its queued/running jobs.
     notebook_id = Column(Integer, ForeignKey("notebooks.id", ondelete="CASCADE"), nullable=True)
@@ -252,7 +256,7 @@ class SyncJob(Base):
         ),
         Index(
             "uq_sync_jobs_active_discovery",
-            "connection_id",
+            "microsoft_connection_id",
             "kind",
             unique=True,
             postgresql_where=text(SYNC_JOB_ACTIVE_DISCOVERY_WHERE),

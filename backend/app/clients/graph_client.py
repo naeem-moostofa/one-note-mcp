@@ -54,7 +54,6 @@ _M = TypeVar("_M", GraphNotebook, GraphSection, GraphPage)
 
 InkPoint: TypeAlias = tuple[float, float]
 InkStroke: TypeAlias = list[InkPoint]
-GraphConnectionKey: TypeAlias = int
 
 logger = logging.getLogger(__name__)
 
@@ -69,9 +68,9 @@ _slots: WeakValueDictionary[int, asyncio.Semaphore] = WeakValueDictionary()
 
 
 class GraphRateLimiter(Protocol):
-    async def acquire(self, connection_id: int) -> None: ...
+    async def acquire(self, microsoft_connection_id: int) -> None: ...
 
-    async def throttle(self, connection_id: int, retry_after: float) -> None: ...
+    async def throttle(self, microsoft_connection_id: int, retry_after: float) -> None: ...
 
 
 def _is_retryable(error: BaseException) -> bool:
@@ -405,15 +404,15 @@ class GraphClient:
         url: str,
         access_token: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> httpx.Response:
         # Reserve immediately before each HTTP attempt, including retries and pagination.
-        slot = _slots.setdefault(connection_key, asyncio.Semaphore(settings.SYNC_GRAPH_CONCURRENCY))
+        slot = _slots.setdefault(microsoft_connection_id, asyncio.Semaphore(settings.SYNC_GRAPH_CONCURRENCY))
         async with slot:
-            await self._limiter.acquire(connection_key)
+            await self._limiter.acquire(microsoft_connection_id)
             response = await self._client.get(url, headers=self._headers(access_token))
             if response.status_code in _THROTTLE_STATUS_CODES:
-                await self._limiter.throttle(connection_key, _parse_retry_after(response))
+                await self._limiter.throttle(microsoft_connection_id, _parse_retry_after(response))
             response.raise_for_status()
             return response
 
@@ -423,7 +422,7 @@ class GraphClient:
         access_token: str,
         model: type[_M],
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> GraphList[_M]:
         """Enumerate a Graph collection via ``$skip`` paging; return items + completeness.
 
@@ -438,7 +437,9 @@ class GraphClient:
             paged_url = f"{url}{separator}$top={_GRAPH_LIST_PAGE_SIZE}&$skip={skip}"
             if skip == 0:
                 paged_url += "&$count=true"
-            response = await self._get(paged_url, access_token, connection_key=connection_key)
+            response = await self._get(
+                paged_url, access_token, microsoft_connection_id=microsoft_connection_id
+            )
             data = response.json()
             if skip == 0:
                 raw_count = data.get("@odata.count")
@@ -459,14 +460,14 @@ class GraphClient:
         access_token: str,
         page_id: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> tuple[str, str | None]:
         """Fetch page HTML and InkML in one beta call.
 
         Raises on HTTP failure so the caller can fall back to the v1.0 HTML endpoint.
         """
         url = f"{_BETA_URL}/me/onenote/pages/{page_id}/content?includeInkML=true"
-        response = await self._get(url, access_token, connection_key=connection_key)
+        response = await self._get(url, access_token, microsoft_connection_id=microsoft_connection_id)
         content_type = response.headers.get("content-type", "")
         html, inkml_xml = _split_content_multipart(content_type, response.content)
         if html is None:
@@ -479,13 +480,13 @@ class GraphClient:
         self,
         access_token: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> GraphList[GraphNotebook]:
         return await self._get_all(
             f"{_BASE_URL}/me/onenote/notebooks",
             access_token,
             GraphNotebook,
-            connection_key=connection_key,
+            microsoft_connection_id=microsoft_connection_id,
         )
 
     async def get_sections(
@@ -493,13 +494,13 @@ class GraphClient:
         access_token: str,
         notebook_id: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> GraphList[GraphSection]:
         return await self._get_all(
             f"{_BASE_URL}/me/onenote/notebooks/{notebook_id}/sections",
             access_token,
             GraphSection,
-            connection_key=connection_key,
+            microsoft_connection_id=microsoft_connection_id,
         )
 
     async def get_pages(
@@ -507,13 +508,13 @@ class GraphClient:
         access_token: str,
         section_id: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> GraphList[GraphPage]:
         return await self._get_all(
             f"{_BASE_URL}/me/onenote/sections/{section_id}/pages",
             access_token,
             GraphPage,
-            connection_key=connection_key,
+            microsoft_connection_id=microsoft_connection_id,
         )
 
     async def get_page_content(
@@ -521,12 +522,12 @@ class GraphClient:
         access_token: str,
         page_id: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> str:
         response = await self._get(
             f"{_BASE_URL}/me/onenote/pages/{page_id}/content",
             access_token,
-            connection_key=connection_key,
+            microsoft_connection_id=microsoft_connection_id,
         )
         return response.text
 
@@ -535,10 +536,12 @@ class GraphClient:
         access_token: str,
         resource_url: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> bytes:
         """Fetch image bytes from a Graph resource URL extracted from page HTML."""
-        response = await self._get(resource_url, access_token, connection_key=connection_key)
+        response = await self._get(
+            resource_url, access_token, microsoft_connection_id=microsoft_connection_id
+        )
         return response.content
 
     async def get_page_content_with_ink(
@@ -546,7 +549,7 @@ class GraphClient:
         access_token: str,
         page_id: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> GraphPageContent:
         """Fetch page content and parse elements in visual reading order (CSS top/left sorted).
 
@@ -558,7 +561,7 @@ class GraphClient:
             html, inkml_xml = await self._get_content_with_inkml(
                 access_token,
                 page_id,
-                connection_key=connection_key,
+                microsoft_connection_id=microsoft_connection_id,
             )
         except (httpx.HTTPError, GraphAPIError) as error:
             # Database errors and rate-limit deferrals must propagate without a second attempt.
@@ -566,7 +569,9 @@ class GraphClient:
                 "Beta content fetch failed for page %s (%s) — falling back to v1.0 /content without ink",
                 page_id, error,
             )
-            html = await self.get_page_content(access_token, page_id, connection_key=connection_key)
+            html = await self.get_page_content(
+                access_token, page_id, microsoft_connection_id=microsoft_connection_id
+            )
             inkml_xml = None
 
         elements = _parse_page_elements(html)

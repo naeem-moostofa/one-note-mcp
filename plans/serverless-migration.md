@@ -292,7 +292,7 @@ to run at once.
 ### Graph rate limits
 
 The API, live MCP notebook listing and sync worker share one Neon row per
-Microsoft connection. Search and snippet expansion read stored notes and spend
+[Microsoft connection](connection-data-model.md). Search and snippet expansion read stored notes and spend
 no Graph quota. No Redis service or periodic cleanup job is required.
 
 - The [Graph client](../backend/app/clients/graph_client.py) asks for a slot

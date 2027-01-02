@@ -27,7 +27,6 @@ import asyncio
 import logging
 from datetime import datetime, timedelta
 
-from app.clients.graph_client import GraphConnectionKey
 from app.clients.msal_client import get_msal_client
 from app.clients.ocr_client import get_ocr_client
 from app.core.database import AsyncSessionLocal, engine
@@ -60,12 +59,14 @@ def _close(left: datetime | None, right: datetime | None) -> bool:
 async def _pick_notebook(
     service: SyncService,
     access_token: str,
-    connection_key: GraphConnectionKey,
+    microsoft_connection_id: int,
     small_threshold: int,
 ):
     """Scan Graph (metadata only) and return (graph_notebook, page_count, max_page_modified)
     for the smallest non-empty notebook. Stops early at the first <= small_threshold."""
-    graph_notebooks = await service._graph_client.get_notebooks(access_token, connection_key=connection_key)
+    graph_notebooks = await service._graph_client.get_notebooks(
+        access_token, microsoft_connection_id=microsoft_connection_id
+    )
     log.info("Scanning %d notebooks for the smallest non-empty one…", len(graph_notebooks.items))
 
     best = None  # (graph_notebook, count, max_modified)
@@ -73,7 +74,7 @@ async def _pick_notebook(
         sections = await service._graph_client.get_sections(
             access_token,
             graph_notebook.id,
-            connection_key=connection_key,
+            microsoft_connection_id=microsoft_connection_id,
         )
         pages = []
         for section in sections.items:
@@ -81,7 +82,7 @@ async def _pick_notebook(
                 (await service._graph_client.get_pages(
                     access_token,
                     section.id,
-                    connection_key=connection_key,
+                    microsoft_connection_id=microsoft_connection_id,
                 )).items
             )
         count = len(pages)
@@ -112,13 +113,16 @@ async def _run(notebook_id_override: int | None, small_threshold: int, use_ocr: 
             )
             notebook_service = NotebookService(session)
 
-            connections = await service._connection_repo.get_all_active()
-            _assert(len(connections) >= 1, f"found an active Microsoft connection (got {len(connections)})")
-            connection = connections[0]
-            user_id = connection.user_id
-            connection_key = connection.id
+            microsoft_connections = await service._microsoft_connection_repo.get_all_active()
+            _assert(
+                len(microsoft_connections) >= 1,
+                f"found an active Microsoft connection (got {len(microsoft_connections)})",
+            )
+            microsoft_connection = microsoft_connections[0]
+            user_id = microsoft_connection.user_id
+            microsoft_connection_id = microsoft_connection.id
 
-            access_token = await service._acquire_token(connection)
+            access_token = await service._acquire_token(microsoft_connection)
             _assert(access_token is not None, "acquired a Graph access token (account still connected)")
 
             # --- Phase 1: Refresh must NOT touch last_modified_datetime ---
@@ -135,14 +139,14 @@ async def _run(notebook_id_override: int | None, small_threshold: int, use_ocr: 
                 _assert(chosen_db is not None, f"--notebook-id {notebook_id_override} belongs to the connected user")
                 graph_notebooks = await service._graph_client.get_notebooks(
                     access_token,
-                    connection_key=connection_key,
+                    microsoft_connection_id=microsoft_connection_id,
                 )
                 graph_notebook = next((gn for gn in graph_notebooks.items if gn.id == chosen_db.onenote_id), None)
                 _assert(graph_notebook is not None, "the chosen notebook still exists in Graph")
                 sections = await service._graph_client.get_sections(
                     access_token,
                     graph_notebook.id,
-                    connection_key=connection_key,
+                    microsoft_connection_id=microsoft_connection_id,
                 )
                 pages = []
                 for section in sections.items:
@@ -150,7 +154,7 @@ async def _run(notebook_id_override: int | None, small_threshold: int, use_ocr: 
                         (await service._graph_client.get_pages(
                             access_token,
                             section.id,
-                            connection_key=connection_key,
+                            microsoft_connection_id=microsoft_connection_id,
                         )).items
                     )
                 _assert(len(pages) >= 1, f"chosen notebook has pages to sync (got {len(pages)})")
@@ -159,7 +163,7 @@ async def _run(notebook_id_override: int | None, small_threshold: int, use_ocr: 
                 graph_notebook, _count, expected_max = await _pick_notebook(
                     service,
                     access_token,
-                    connection_key,
+                    microsoft_connection_id,
                     small_threshold,
                 )
                 chosen_db = next((nb for nb in db_notebooks if nb.onenote_id == graph_notebook.id), None)

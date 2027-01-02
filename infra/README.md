@@ -186,7 +186,11 @@ aws logs put-log-events @argsAWS --log-events (ConvertTo-Json -InputObject @($ev
    Verify the database and project separately before any schema change.
 3. At release time back up the database and use the direct host with
    `POSTGRES_TLS=true` and `POSTGRES_POOLED=false` to run `uv run alembic upgrade head`
-   once. Revision `9a5d1718e652` is required even for API-only live Graph listing.
+   once. Both packages require revision `8bf54e9cd261`, even for API-only live
+   Graph listing. It renames the Microsoft connection columns on `sync_jobs`
+   and `graph_budgets`. Stop older readers and writers before upgrading.
+   A rollback to code expecting `connection_id` also requires stopping both
+   packages and reverting the rename to `9a5d1718e652` before resuming traffic.
    Never run migrations on Lambda startup.
 4. Stage each config out of band in the same region as an SSM Standard
    SecureString with the default SSM key. Use separate least-privilege DB roles

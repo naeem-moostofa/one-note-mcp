@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 # Web grants aren't revoked per-row (revocation is WorkOS-side), so there's no
 # mcp_connections.id to carry — current_scope() only reads it back as an opaque
 # value, so a sentinel is fine.
-_WEB_CONNECTION_SENTINEL = 0
+_WEB_MCP_CONNECTION_SENTINEL = 0
 
 
 def extract_user_id_from_claims(claims: dict) -> int | None:
@@ -65,7 +65,7 @@ async def resolve_jwt_identity(user_id: int, session: AsyncSession) -> ResolvedM
     notebooks = await NotebookRepository(session).list_by_user(user_id)
     allowed = sorted(notebook.id for notebook in notebooks if notebook.sync_enabled)
     return ResolvedMCPConnection(
-        connection_id=_WEB_CONNECTION_SENTINEL,
+        mcp_connection_id=_WEB_MCP_CONNECTION_SENTINEL,
         user_id=user_id,
         allowed_notebook_ids=allowed,
         walkthrough_completed=user.walkthrough_completed,

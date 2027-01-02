@@ -100,16 +100,18 @@ async def _resolve_page(
 
 
 async def _acquire_token(session: AsyncSession, user_id: int) -> tuple[str, int]:
-    connection = await session.scalar(
+    microsoft_connection = await session.scalar(
         select(MicrosoftConnection).where(MicrosoftConnection.user_id == user_id)
     )
-    if connection is None:
+    if microsoft_connection is None:
         raise SystemExit(f"No Microsoft connection for user {user_id}")
     try:
-        result = get_msal_client().acquire_token_silent(decrypt(connection.encrypted_msal_token_cache))
+        result = get_msal_client().acquire_token_silent(
+            decrypt(microsoft_connection.encrypted_msal_token_cache)
+        )
     except MSALAuthError:
         raise SystemExit("Re-auth required — reconnect your Microsoft account via the app first.")
-    return result.access_token, connection.id
+    return result.access_token, microsoft_connection.id
 
 
 async def main(
@@ -125,7 +127,7 @@ async def main(
             "Resolved: id=%d title=%r section=%r notebook=%r",
             resolved.page_db_id, resolved.page_title, resolved.section_name, resolved.notebook_name,
         )
-        access_token, connection_key = await _acquire_token(session, resolved.user_id)
+        access_token, microsoft_connection_id = await _acquire_token(session, resolved.user_id)
 
     target_dir = output_dir / f"{resolved.page_db_id}_{_safe_filename(resolved.page_title or resolved.page_onenote_id)}"
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -136,7 +138,7 @@ async def main(
         page_content = await graph_client.get_page_content_with_ink(
             access_token,
             resolved.page_onenote_id,
-            connection_key=connection_key,
+            microsoft_connection_id=microsoft_connection_id,
         )
 
         text_elements = [element for element in page_content.elements if element.kind == "text" and element.text]
@@ -155,7 +157,9 @@ async def main(
             urls = [element.image_url for element in image_elements]
             results = await asyncio.gather(
                 *[
-                    graph_client.get_page_image(access_token, url, connection_key=connection_key)
+                    graph_client.get_page_image(
+                        access_token, url, microsoft_connection_id=microsoft_connection_id
+                    )
                     for url in urls
                 ],
                 return_exceptions=True,

@@ -148,7 +148,7 @@ async def execute(job, deadline):
             checkpoint=checkpoint,
         )
         owner = await session.scalar(
-            select(MicrosoftConnection.user_id).where(MicrosoftConnection.id == job.connection_id)
+            select(MicrosoftConnection.user_id).where(MicrosoftConnection.id == job.microsoft_connection_id)
         )
         if owner != job.user_id:
             return "cancelled", None
@@ -163,12 +163,12 @@ async def execute(job, deadline):
             latest = await service.sync_notebook_content(job.notebook_id)
             return "succeeded", latest
 
-        notebooks = await service.discover_notebooks(job.connection_id)
+        notebooks = await service.discover_notebooks(job.microsoft_connection_id)
         for notebook in notebooks:
             if notebook.sync_enabled:
                 await SyncJobRepository(session).enqueue(
                     kind=SyncJobKind.NOTEBOOK_CONTENT,
-                    connection_id=job.connection_id,
+                    microsoft_connection_id=job.microsoft_connection_id,
                     user_id=job.user_id,
                     notebook_id=notebook.id,
                     source=SyncJobSource.AUTO,

@@ -392,7 +392,7 @@ class ResolvedMCPConnection(BaseModel):
     `walkthrough_completed` rides along from the same `users` row the auth path
     already loads, so the walkthrough gate costs no extra query per tool call.
     """
-    connection_id: int
+    mcp_connection_id: int
     user_id: int
     allowed_notebook_ids: list[int]
     walkthrough_completed: bool = False
@@ -531,7 +531,7 @@ class SyncJobResponse(BaseModel):
 
     id: int
     kind: SyncJobKind
-    connection_id: int
+    microsoft_connection_id: int
     user_id: int
     notebook_id: Optional[int] = None
     status: SyncJobStatus

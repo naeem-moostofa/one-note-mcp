@@ -144,18 +144,19 @@ async def _run(ids: dict[str, int]) -> None:
             display_name="smoke test",
         )
         await session.commit()
-    conn_id = created.id
+    mcp_connection_id = created.id
     raw_token = created.raw_token
     _assert(created.scope_all_notebooks is True, "MCPConnectionCreatedResponse echoes the scope_all_notebooks flag")
     _assert(created.notebook_ids is None, "scope_all_notebooks=True → notebook_ids omitted in the response")
     _assert(created.display_name == "smoke test", "display_name round-trips")
-    log.info("Created connection %d with raw token len=%d", conn_id, len(raw_token))
+    log.info("Created connection %d with raw token len=%d", mcp_connection_id, len(raw_token))
 
     async with AsyncSessionLocal() as session:
         scope = await MCPConnectionService(session).resolve_token(raw_token)
         await session.commit()
     _assert(scope is not None, "resolve_token returned a scope")
     assert scope is not None
+    _assert(scope.mcp_connection_id == mcp_connection_id, "scope identifies the issued MCP token")
     _assert(scope.user_id == ids["user_id"], "scope.user_id matches the owning user")
     _assert(
         set(scope.allowed_notebook_ids) == {ids["cs_notebook"], ids["personal_notebook"]},
@@ -295,8 +296,8 @@ async def _run(ids: dict[str, int]) -> None:
         "AccessToken.claims carries the resolved notebook scope",
     )
     _assert(
-        access.claims["onenote_mcp_connection_id"] == conn_id,
-        "AccessToken.claims carries the connection id",
+        access.claims["onenote_mcp_connection_id"] == mcp_connection_id,
+        "AccessToken.claims carries the MCP connection ID",
     )
 
     bad_access = await verifier.verify_token("onmcp_definitely-not-a-real-token")
@@ -304,7 +305,9 @@ async def _run(ids: dict[str, int]) -> None:
 
     # 7. Revoke flow.
     async with AsyncSessionLocal() as session:
-        await MCPConnectionService(session).revoke(user_id=ids["user_id"], connection_id=conn_id)
+        await MCPConnectionService(session).revoke(
+            user_id=ids["user_id"], mcp_connection_id=mcp_connection_id
+        )
         await session.commit()
     async with AsyncSessionLocal() as session:
         revoked_scope = await MCPConnectionService(session).resolve_token(raw_token)

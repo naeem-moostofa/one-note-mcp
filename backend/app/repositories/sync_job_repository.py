@@ -44,7 +44,7 @@ class SyncJobRepository:
         self,
         *,
         kind: SyncJobKind,
-        connection_id: int,
+        microsoft_connection_id: int,
         user_id: int,
         source: SyncJobSource,
         notebook_id: int | None = None,
@@ -56,10 +56,10 @@ class SyncJobRepository:
         Returns the created job, or None when an active duplicate already existed — that return
         value is the dedup signal (spam-clicked syncs / overlapping cron runs collapse to one job).
         The conflict arbiter is chosen by kind: content jobs dedup per notebook, discovery jobs
-        per connection (their notebook_id is NULL, so the per-notebook index never applies)."""
+        per Microsoft connection (their notebook_id is NULL, so the per-notebook index never applies)."""
         if kind == SyncJobKind.DISCOVERY:
             conflict_kwargs = {
-                "index_elements": ["connection_id", "kind"],
+                "index_elements": ["microsoft_connection_id", "kind"],
                 "index_where": text(SYNC_JOB_ACTIVE_DISCOVERY_WHERE),
             }
         else:
@@ -72,7 +72,7 @@ class SyncJobRepository:
             pg_insert(SyncJob)
             .values(
                 kind=kind,
-                connection_id=connection_id,
+                microsoft_connection_id=microsoft_connection_id,
                 user_id=user_id,
                 notebook_id=notebook_id,
                 source=source,

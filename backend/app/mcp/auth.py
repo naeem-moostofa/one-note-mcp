@@ -24,7 +24,7 @@ from app.services.mcp_connection_service import MCPConnectionService
 
 # Prefixed claim keys so they can't collide with anything FastMCP / future
 # providers might stash in the same dict.
-_CLAIM_CONNECTION_ID = "onenote_mcp_connection_id"
+_CLAIM_MCP_CONNECTION_ID = "onenote_mcp_connection_id"
 _CLAIM_ALLOWED_NOTEBOOK_IDS = "onenote_mcp_allowed_notebook_ids"
 _CLAIM_WALKTHROUGH_COMPLETED = "onenote_mcp_walkthrough_completed"
 
@@ -51,7 +51,7 @@ class MCPConnectionTokenVerifier(TokenVerifier):
             client_id=str(scope.user_id),
             scopes=[],  # we don't model OAuth-style scopes; allowed notebooks live in claims
             claims={
-                _CLAIM_CONNECTION_ID: scope.connection_id,
+                _CLAIM_MCP_CONNECTION_ID: scope.mcp_connection_id,
                 _CLAIM_ALLOWED_NOTEBOOK_IDS: scope.allowed_notebook_ids,
                 _CLAIM_WALKTHROUGH_COMPLETED: scope.walkthrough_completed,
             },
@@ -70,7 +70,7 @@ def current_scope() -> ResolvedMCPConnection:
     if access is None:
         raise RuntimeError("current_scope() called outside an authenticated MCP request")
     return ResolvedMCPConnection(
-        connection_id=access.claims[_CLAIM_CONNECTION_ID],
+        mcp_connection_id=access.claims[_CLAIM_MCP_CONNECTION_ID],
         user_id=int(access.client_id),
         allowed_notebook_ids=list(access.claims[_CLAIM_ALLOWED_NOTEBOOK_IDS]),
         walkthrough_completed=bool(access.claims.get(_CLAIM_WALKTHROUGH_COMPLETED, False)),

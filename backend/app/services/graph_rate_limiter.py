@@ -34,12 +34,14 @@ def _reserve(state: GraphBudgetState, now: datetime) -> datetime | None:
     return None
 
 
-async def _get_locked_budget(budgets: GraphBudgetRepository, connection_id: int) -> GraphBudgetResponse:
-    state = await budgets.get_by_connection_id(connection_id, for_update=True)
+async def _get_locked_budget(
+    budgets: GraphBudgetRepository, microsoft_connection_id: int
+) -> GraphBudgetResponse:
+    state = await budgets.get_by_microsoft_connection_id(microsoft_connection_id, for_update=True)
     if state is None:
         # Concurrent cold starts can both see a missing row. Always read the winner's state.
-        await budgets.create(connection_id)
-        state = await budgets.get_by_connection_id(connection_id, for_update=True)
+        await budgets.create(microsoft_connection_id)
+        state = await budgets.get_by_microsoft_connection_id(microsoft_connection_id, for_update=True)
         if state is None:
             raise RuntimeError("Graph budget unavailable after creation")
     return state
@@ -48,24 +50,24 @@ async def _get_locked_budget(budgets: GraphBudgetRepository, connection_id: int)
 class SharedGraphRateLimiter:
     """Each attempt commits independently of the notebook transaction, before HTTP."""
 
-    async def acquire(self, connection_id: int) -> None:
+    async def acquire(self, microsoft_connection_id: int) -> None:
         async with AsyncSessionLocal.begin() as session:
             budgets = GraphBudgetRepository(session)
-            state = await _get_locked_budget(budgets, connection_id)
+            state = await _get_locked_budget(budgets, microsoft_connection_id)
             retry_at = _reserve(state, state.checked_at)
             if retry_at is not None:
                 raise GraphDeferred(retry_at)
-            await budgets.update(connection_id, GraphBudgetUpdate(starts=state.starts))
+            await budgets.update(microsoft_connection_id, GraphBudgetUpdate(starts=state.starts))
 
-    async def throttle(self, connection_id: int, retry_after: float) -> None:
+    async def throttle(self, microsoft_connection_id: int, retry_after: float) -> None:
         async with AsyncSessionLocal.begin() as session:
             budgets = GraphBudgetRepository(session)
-            state = await _get_locked_budget(budgets, connection_id)
+            state = await _get_locked_budget(budgets, microsoft_connection_id)
             retry_at = state.checked_at + timedelta(seconds=retry_after or 60)
             if state.retry_at is not None and state.retry_at >= retry_at:
                 retry_at = state.retry_at
             else:
-                await budgets.update(connection_id, GraphBudgetUpdate(retry_at=retry_at))
+                await budgets.update(microsoft_connection_id, GraphBudgetUpdate(retry_at=retry_at))
         # Raise outside the transaction so the cooldown survives the deferral.
         raise GraphDeferred(retry_at)
 
@@ -81,8 +83,8 @@ class LocalGraphRateLimiter:
     def __init__(self) -> None:
         self._budgets: dict[int, _LocalBudget] = {}
 
-    def _budget_for(self, connection_id: int, now: datetime) -> _LocalBudget:
-        if connection_id not in self._budgets:
+    def _budget_for(self, microsoft_connection_id: int, now: datetime) -> _LocalBudget:
+        if microsoft_connection_id not in self._budgets:
             # Evict idle connections only when adding a new one.
             cutoff = now - _HOUR
             self._budgets = {
@@ -90,13 +92,13 @@ class LocalGraphRateLimiter:
                 if (state.starts and state.starts[-1] > cutoff)
                 or (state.retry_at and state.retry_at > now)
             }
-            self._budgets[connection_id] = _LocalBudget()
-        return self._budgets[connection_id]
+            self._budgets[microsoft_connection_id] = _LocalBudget()
+        return self._budgets[microsoft_connection_id]
 
-    async def acquire(self, connection_id: int) -> None:
+    async def acquire(self, microsoft_connection_id: int) -> None:
         while True:
             now = datetime.now(UTC)
-            state = self._budget_for(connection_id, now)
+            state = self._budget_for(microsoft_connection_id, now)
             # No await between checking and recording on the local event loop.
             retry_at = _reserve(state, now)
             if retry_at is None:
@@ -105,8 +107,8 @@ class LocalGraphRateLimiter:
                 return
             await asyncio.sleep((retry_at - now).total_seconds())
 
-    async def throttle(self, connection_id: int, retry_after: float) -> None:
-        state = self._budgets[connection_id]
+    async def throttle(self, microsoft_connection_id: int, retry_after: float) -> None:
+        state = self._budgets[microsoft_connection_id]
         now = datetime.now(UTC)
         if state.last_throttle is None or now - state.last_throttle > timedelta(minutes=2):
             state.level = 0

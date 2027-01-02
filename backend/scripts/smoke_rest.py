@@ -21,6 +21,7 @@ import logging
 import httpx
 
 from app.core.auth import create_jwt
+from app.core.config import settings
 from app.core.database import AsyncSessionLocal, engine
 from app.main import app
 from app.models import MicrosoftConnection, MicrosoftConnectionStatus, Notebook, User
@@ -150,8 +151,8 @@ async def _run(ids: dict[str, int]) -> None:
         _assert(response.status_code == 201, f"POST mcp-connection → 201 (got {response.status_code})")
         created = response.json()
         _assert(created["raw_token"].startswith("onmcp_"), "create response carries the raw_token")
-        _assert(created["mcp_url"].endswith("/mcp"), f"create response carries mcp_url (got {created.get('mcp_url')!r})")
-        conn_id = created["id"]
+        _assert(created["mcp_url"] == settings.MCP_SERVER_URL, "create response carries the configured MCP URL")
+        mcp_connection_id = created["id"]
 
         # foreign notebook_ids → 400
         response = await client.post("/api/mcp-connections", headers=authorization_header, json={
@@ -171,10 +172,12 @@ async def _run(ids: dict[str, int]) -> None:
         # --- DELETE /api/mcp-connections/{id} ---
         response = await client.delete(f"/api/mcp-connections/999999", headers=authorization_header)
         _assert(response.status_code == 404, f"DELETE nonexistent connection → 404 (got {response.status_code})")
-        response = await client.delete(f"/api/mcp-connections/{conn_id}", headers=authorization_header)
+        response = await client.delete(
+            f"/api/mcp-connections/{mcp_connection_id}", headers=authorization_header
+        )
         _assert(response.status_code == 204, f"DELETE own connection → 204 (got {response.status_code})")
         response = await client.get("/api/mcp-connections", headers=authorization_header)
-        revoked = next(row for row in response.json() if row["id"] == conn_id)
+        revoked = next(row for row in response.json() if row["id"] == mcp_connection_id)
         _assert(revoked["revoked_at"] is not None, "the connection now shows revoked_at set")
 
 

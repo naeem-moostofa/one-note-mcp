@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.clients.graph_client import GraphClient, GraphConnectionKey, composite_page
+from app.clients.graph_client import GraphClient, composite_page
 from app.clients.msal_client import MSALClient
 from app.core.config import settings
 from app.core.encryption import decrypt, encrypt
@@ -93,39 +93,39 @@ class SyncService:
         # Graph and Vision concurrency are capped inside their clients; this only bounds how
         # many pages are in flight through the pipeline (memory + Pillow CPU).
         self._page_worker_concurrency = max(1, page_worker_concurrency)
-        self._connection_repo = MicrosoftConnectionRepository(session)
+        self._microsoft_connection_repo = MicrosoftConnectionRepository(session)
         self._notebook_repo = NotebookRepository(session)
         self._section_repo = SectionRepository(session)
         self._page_repo = PageRepository(session)
 
     async def run(self) -> None:
         """Full sync — all notebooks, sections, and pages for all active connections."""
-        connections = await self._connection_repo.get_all_active()
-        for connection in connections:
+        microsoft_connections = await self._microsoft_connection_repo.get_all_active()
+        for microsoft_connection in microsoft_connections:
             try:
-                await self._sync_connection(connection)
+                await self._sync_microsoft_connection(microsoft_connection)
             except Exception:
-                logger.exception("Failed to sync connection %s", connection.id)
+                logger.exception("Failed to sync Microsoft connection %s", microsoft_connection.id)
 
     async def sync_notebooks_only(self) -> None:
         """Fetch the notebook list from Graph and upsert to DB. No sections or pages."""
-        connections = await self._connection_repo.get_all_active()
-        for connection in connections:
-            access_token = await self._acquire_token(connection)
+        microsoft_connections = await self._microsoft_connection_repo.get_all_active()
+        for microsoft_connection in microsoft_connections:
+            access_token = await self._acquire_token(microsoft_connection)
             if access_token is None:
                 continue
             graph_notebooks = await self._graph_client.get_notebooks(
                 access_token,
-                connection_key=connection.id,
+                microsoft_connection_id=microsoft_connection.id,
             )
             db_notebooks = await self._notebook_repo.upsert_many(
-                connection.user_id,
+                microsoft_connection.user_id,
                 [
                     NotebookCreate(onenote_id=graph_notebook.id, display_name=graph_notebook.display_name)
                     for graph_notebook in graph_notebooks.items
                 ],
             )
-            logger.info("Synced %d notebooks for user %s", len(db_notebooks), connection.user_id)
+            logger.info("Synced %d notebooks for user %s", len(db_notebooks), microsoft_connection.user_id)
 
     async def sync_notebook_content(self, notebook_id: int) -> datetime | None:
         """Core content sync for one notebook (token → sections → pages → OCR).
@@ -140,31 +140,33 @@ class SyncService:
         if notebook is None:
             logger.warning("sync_notebook_content: notebook %s not found", notebook_id)
             return None
-        connection = await self._connection_repo.get_by_user_id(notebook.user_id)
-        if connection is None:
+        microsoft_connection = await self._microsoft_connection_repo.get_by_user_id(notebook.user_id)
+        if microsoft_connection is None:
             raise RuntimeError(f"No Microsoft connection for user {notebook.user_id}")
-        access_token = await self._acquire_token(connection)
+        access_token = await self._acquire_token(microsoft_connection)
         if access_token is None:
             raise RuntimeError("Re-auth required — reconnect your Microsoft account")
-        return await self._sync_notebook(notebook, access_token, connection_key=connection.id)
+        return await self._sync_notebook(
+            notebook, access_token, microsoft_connection_id=microsoft_connection.id
+        )
 
-    async def discover_notebooks(self, connection_id: int) -> list[NotebookResponse]:
+    async def discover_notebooks(self, microsoft_connection_id: int) -> list[NotebookResponse]:
         """Names-only discovery for one connection: list → upsert → delete-stale.
 
         Worker entry point for a `discovery` job. Raises if the connection is gone or
         needs re-auth so the job records a clear error instead of silently no-opping."""
-        connection = await self._connection_repo.get_by_id(connection_id)
-        if connection is None:
-            raise RuntimeError(f"Microsoft connection {connection_id} not found")
-        if connection.status != MicrosoftConnectionStatus.ACTIVE:
+        microsoft_connection = await self._microsoft_connection_repo.get_by_id(microsoft_connection_id)
+        if microsoft_connection is None:
+            raise RuntimeError(f"Microsoft connection {microsoft_connection_id} not found")
+        if microsoft_connection.status != MicrosoftConnectionStatus.ACTIVE:
             raise RuntimeError("Microsoft connection needs re-auth")
-        access_token = await self._acquire_token(connection)
+        access_token = await self._acquire_token(microsoft_connection)
         if access_token is None:
             raise RuntimeError("Re-auth required — reconnect your Microsoft account")
         return await self._discover_notebooks(
-            connection.user_id,
+            microsoft_connection.user_id,
             access_token,
-            connection_key=connection.id,
+            microsoft_connection_id=microsoft_connection.id,
         )
 
     async def sync_single_notebook(self, notebook_id: int) -> None:
@@ -196,23 +198,23 @@ class SyncService:
             await self._notebook_repo.update(notebook_id, NotebookUpdate(sync_status=NotebookSyncStatus.FAILED))
             await self._session.commit()
 
-    async def _acquire_token(self, connection: MicrosoftConnectionResponse) -> str | None:
+    async def _acquire_token(self, microsoft_connection: MicrosoftConnectionResponse) -> str | None:
         """Acquire a fresh access token and save the updated cache. Returns None if re-auth needed."""
         try:
             token_result = self._msal_client.acquire_token_silent(
-                decrypt(connection.encrypted_msal_token_cache)
+                decrypt(microsoft_connection.encrypted_msal_token_cache)
             )
         except MSALAuthError:
-            logger.warning("Re-auth required for connection %s", connection.id)
-            await self._connection_repo.update(
-                connection.id,
+            logger.warning("Re-auth required for Microsoft connection %s", microsoft_connection.id)
+            await self._microsoft_connection_repo.update(
+                microsoft_connection.id,
                 MicrosoftConnectionUpdate(status=MicrosoftConnectionStatus.NEEDS_REAUTH),
             )
             await self._session.commit()  # persist the status flip and release the row lock now
             return None
 
-        await self._connection_repo.update(
-            connection.id,
+        await self._microsoft_connection_repo.update(
+            microsoft_connection.id,
             MicrosoftConnectionUpdate(encrypted_msal_token_cache=encrypt(token_result.serialized_cache)),
         )
         # Commit immediately: this write takes a row lock on the connection, and the caller goes
@@ -227,10 +229,12 @@ class SyncService:
         user_id: int,
         access_token: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> list[NotebookResponse]:
         """Names-only Graph discovery: list → upsert → delete-stale. Shared by full sync and refresh."""
-        graph_notebooks = await self._graph_client.get_notebooks(access_token, connection_key=connection_key)
+        graph_notebooks = await self._graph_client.get_notebooks(
+            access_token, microsoft_connection_id=microsoft_connection_id
+        )
         if self.checkpoint is not None and not graph_notebooks.complete:
             raise RuntimeError("Incomplete notebook listing")
         graph_notebook_ids = {graph_notebook.id for graph_notebook in graph_notebooks.items}
@@ -261,26 +265,28 @@ class SyncService:
 
     async def refresh_notebook_list(self, user_id: int) -> None:
         """Web-triggered names-only discovery for one user. Raises ConflictError if no usable connection."""
-        connection = await self._connection_repo.get_by_user_id(user_id)
-        if connection is None or connection.status != MicrosoftConnectionStatus.ACTIVE:
+        microsoft_connection = await self._microsoft_connection_repo.get_by_user_id(user_id)
+        if microsoft_connection is None or microsoft_connection.status != MicrosoftConnectionStatus.ACTIVE:
             raise ConflictError("No active Microsoft connection — connect your account first")
-        access_token = await self._acquire_token(connection)
+        access_token = await self._acquire_token(microsoft_connection)
         if access_token is None:
             # _acquire_token already flipped the connection to NEEDS_REAUTH
             raise ConflictError("Microsoft session expired — reconnect your account")
-        await self._discover_notebooks(connection.user_id, access_token, connection_key=connection.id)
+        await self._discover_notebooks(
+            microsoft_connection.user_id, access_token, microsoft_connection_id=microsoft_connection.id
+        )
 
-    async def _sync_connection(self, connection: MicrosoftConnectionResponse) -> None:
-        access_token = await self._acquire_token(connection)
+    async def _sync_microsoft_connection(self, microsoft_connection: MicrosoftConnectionResponse) -> None:
+        access_token = await self._acquire_token(microsoft_connection)
         if access_token is None:
             return
 
-        logger.info("Token acquired for user %s", connection.user_id)
+        logger.info("Token acquired for user %s", microsoft_connection.user_id)
 
         db_notebooks = await self._discover_notebooks(
-            connection.user_id,
+            microsoft_connection.user_id,
             access_token,
-            connection_key=connection.id,
+            microsoft_connection_id=microsoft_connection.id,
         )
 
         enabled_notebooks = [notebook for notebook in db_notebooks if notebook.sync_enabled]
@@ -305,7 +311,7 @@ class SyncService:
                 latest_page_modified = await self._sync_notebook(
                     notebook,
                     access_token,
-                    connection_key=connection.id,
+                    microsoft_connection_id=microsoft_connection.id,
                 )
                 await self._notebook_repo.update(
                     notebook.id,
@@ -326,7 +332,7 @@ class SyncService:
         notebook: NotebookResponse,
         access_token: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> datetime | None:
         """Sync a notebook's sections + pages. Returns the newest page lastModifiedDateTime
         across the whole notebook (None if it has no pages) — the accurate "last edited"
@@ -336,7 +342,7 @@ class SyncService:
         graph_sections = await self._graph_client.get_sections(
             access_token,
             notebook.onenote_id,
-            connection_key=connection_key,
+            microsoft_connection_id=microsoft_connection_id,
         )
         if self.checkpoint is not None and not graph_sections.complete:
             raise RuntimeError("Incomplete section listing")
@@ -370,21 +376,23 @@ class SyncService:
                 if section.id in self.checkpoint.done:
                     continue
                 pages = await self._graph_client.get_pages(
-                    access_token, section.onenote_id, connection_key=connection_key,
+                    access_token, section.onenote_id, microsoft_connection_id=microsoft_connection_id,
                 )
                 if not pages.complete:
                     raise RuntimeError("Incomplete page listing")
                 plan = await self._sync_section_metadata(
                     section, pages.items, notebook.last_synced_at, pages_complete=True,
                 )
-                await self._sync_page_contents(plan.pages_to_sync, access_token, connection_key=connection_key)
+                await self._sync_page_contents(
+                    plan.pages_to_sync, access_token, microsoft_connection_id=microsoft_connection_id
+                )
                 await self.checkpoint.finish_section(section.id, plan.latest_page_modified)
             return self.checkpoint.latest
 
         section_pages = await self._fetch_pages_for_sections(
             db_sections,
             access_token,
-            connection_key=connection_key,
+            microsoft_connection_id=microsoft_connection_id,
         )
 
         latest_page_modified: datetime | None = None
@@ -406,7 +414,9 @@ class SyncService:
                 latest_page_modified = section_plan.latest_page_modified
             pages_to_sync.extend(section_plan.pages_to_sync)
 
-        await self._sync_page_contents(pages_to_sync, access_token, connection_key=connection_key)
+        await self._sync_page_contents(
+            pages_to_sync, access_token, microsoft_connection_id=microsoft_connection_id
+        )
 
         return latest_page_modified
 
@@ -415,13 +425,13 @@ class SyncService:
         sections: list[SectionResponse],
         access_token: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> list[SectionPages]:
         async def fetch_one(section: SectionResponse) -> SectionPages:
             graph_pages = await self._graph_client.get_pages(
                 access_token,
                 section.onenote_id,
-                connection_key=connection_key,
+                microsoft_connection_id=microsoft_connection_id,
             )
             return SectionPages(
                 section=section,
@@ -524,7 +534,7 @@ class SyncService:
         candidates: list[PageContentSyncCandidate],
         access_token: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> None:
         if not candidates:
             return
@@ -539,7 +549,7 @@ class SyncService:
         if self._page_worker_concurrency <= 1:
             for index, candidate in enumerate(candidates, start=1):
                 result = await self._build_page_content_result(
-                    candidate.page, access_token, connection_key=connection_key,
+                    candidate.page, access_token, microsoft_connection_id=microsoft_connection_id,
                 )
                 await self._apply_page_content_result(result, candidate.source_modified_at)
                 self._log_page_progress(index, len(candidates), result)
@@ -555,7 +565,7 @@ class SyncService:
             nonlocal completed
             async with semaphore:
                 result = await self._build_page_content_result(
-                    candidate.page, access_token, connection_key=connection_key,
+                    candidate.page, access_token, microsoft_connection_id=microsoft_connection_id,
                 )
             async with apply_lock:
                 await self._apply_page_content_result(result, candidate.source_modified_at)
@@ -580,14 +590,14 @@ class SyncService:
         page: PageResponse,
         access_token: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> PageContentSyncResult:
         logger.info("      Syncing page '%s'", page.title or page.onenote_id)
         try:
             page_content = await self._graph_client.get_page_content_with_ink(
                 access_token,
                 page.onenote_id,
-                connection_key=connection_key,
+                microsoft_connection_id=microsoft_connection_id,
             )
 
             text_elements = [element for element in page_content.elements if element.kind == "text" and element.text]
@@ -604,7 +614,7 @@ class SyncService:
             image_bytes_map = await self._fetch_page_images(
                 image_elements,
                 access_token,
-                connection_key=connection_key,
+                microsoft_connection_id=microsoft_connection_id,
             )
 
             # Build composite canvas (images at CSS positions, ink strokes on top) and OCR it.
@@ -628,7 +638,7 @@ class SyncService:
             pdf_texts = await self._extract_pdf_attachments(
                 pdf_elements,
                 access_token,
-                connection_key=connection_key,
+                microsoft_connection_id=microsoft_connection_id,
             )
 
             content = self._assemble_page_content(text_elements, ocr_text, pdf_texts)
@@ -658,7 +668,7 @@ class SyncService:
         image_elements: list[GraphPageElement],
         access_token: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> dict[str, bytes]:
         # Sequential on purpose: one image $value request at a time. The GraphClient budget
         # already gates throughput, and most pages have few loose images now that
@@ -674,7 +684,7 @@ class SyncService:
                 image_bytes_map[url] = await self._graph_client.get_page_image(
                     access_token,
                     url,
-                    connection_key=connection_key,
+                    microsoft_connection_id=microsoft_connection_id,
                 )
             except Exception as error:
                 if settings.LAMBDA_COMPONENT:
@@ -687,7 +697,7 @@ class SyncService:
         pdf_elements: list[GraphPageElement],
         access_token: str,
         *,
-        connection_key: GraphConnectionKey,
+        microsoft_connection_id: int,
     ) -> list[str]:
         """Fetch each PDF printout's source file **once** and extract its text locally.
 
@@ -710,7 +720,7 @@ class SyncService:
             pdf_bytes = await self._graph_client.get_page_image(
                 access_token,
                 pdf_element.resource_url,
-                connection_key=connection_key,
+                microsoft_connection_id=microsoft_connection_id,
             )
             logger.info("        PDF '%s': fetched %d bytes", name, len(pdf_bytes))
 
